@@ -1,0 +1,1109 @@
+"""Interactive Rich CLI for branded-tracker (cargar, corte, estado, auditar)."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from collections.abc import Callable, Sequence
+from datetime import date
+from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
+from typing import TextIO
+
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+
+from branded_tracker.deduplicator import deduplicate_batch
+from branded_tracker.excel_repo import (
+    append_transactions,
+    audit_workbook,
+    close_pending_cut,
+    load_workbook_state,
+)
+from branded_tracker.models import (
+    POINTS_PER_USD,
+    TWO_PLACES,
+    AlertEvaluation,
+    AppConfig,
+    Category,
+    CutRateInfo,
+    CutSummary,
+    DeduplicationResult,
+    ParsedRecord,
+    StoredTransaction,
+    TransactionStatus,
+    load_app_config,
+    parse_decimal_strict,
+)
+from branded_tracker.parser import ParseError, parse_raw_transactions
+from branded_tracker.rules import (
+    build_daily_breakdowns,
+    classify_transaction,
+    compute_conciliation,
+    evaluate_threshold_alert,
+    format_cut_label,
+    resolve_cut_rate,
+    suggest_rejection_status,
+    summarize_cuts,
+)
+
+PromptFunc = Callable[[str], str]
+
+
+def _format_rate_pct(rate: Decimal) -> str:
+    pct = (rate * Decimal("100")).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+    if pct == pct.to_integral_value():
+        return f"{int(pct)}%"
+    return f"{pct}%"
+
+
+def _format_usd(amount: Decimal) -> str:
+    quantized = amount.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+    sign = "-" if quantized < Decimal("0") else ""
+    return f"{sign}${abs(quantized):,.2f}"
+
+
+class _InteractivePrompter:
+    """Line prompter that falls back to /dev/tty on POSIX when stdin was piped."""
+
+    def __init__(self, console: Console, custom_prompt: PromptFunc | None = None) -> None:
+        self._console = console
+        self._custom_prompt = custom_prompt
+        self._tty_stream: TextIO | None = None
+
+    def ask(self, prompt_label: str) -> str:
+        if self._custom_prompt is not None:
+            self._console.print(prompt_label, end="")
+            return self._custom_prompt(prompt_label)
+
+        if sys.stdin.isatty():
+            return str(self._console.input(prompt_label))
+
+        if self._tty_stream is None and os.name == "posix":
+            try:
+                self._tty_stream = open("/dev/tty", encoding="utf-8")  # noqa: SIM115
+            except OSError:
+                self._tty_stream = None
+
+        if self._tty_stream is not None:
+            self._console.print(prompt_label, end="")
+            line = self._tty_stream.readline()
+            if not line:
+                raise EOFError("Entrada interactiva cerrada.")
+            return line.rstrip("\r\n")
+
+        self._console.print(prompt_label, end="")
+        line = sys.stdin.readline()
+        if not line:
+            raise EOFError("No hay canal interactivo disponible para confirmación HITL.")
+        return line.rstrip("\r\n")
+
+    def close(self) -> None:
+        if self._tty_stream is not None:
+            self._tty_stream.close()
+            self._tty_stream = None
+
+
+def _render_anchor_table(console: Console, transactions: Sequence[StoredTransaction]) -> None:
+    """Render the last 3 stored transactions as visual anchor."""
+    if not transactions:
+        console.print(
+            Panel(
+                "El libro Excel aún no tiene transacciones registradas (carga inicial).",
+                title="Punto de Anclaje (Últimas Filas)",
+                border_style="cyan",
+            )
+        )
+        return
+
+    tail = transactions[-3:]
+    table = Table(title="Punto de Anclaje — Últimas 3 Filas Registradas", border_style="cyan")
+    table.add_column("Fila", justify="right", style="dim")
+    table.add_column("Fecha", style="bold")
+    table.add_column("Estado")
+    table.add_column("Tipo", style="cyan")
+    table.add_column("Detalles")
+    table.add_column("Monto", justify="right")
+    table.add_column("Corte", style="magenta")
+
+    for tx in tail:
+        monto = (
+            _format_usd(tx.retiro_usd) if tx.retiro_usd is not None else f"{tx.puntos or 0:,} pts"
+        )
+        table.add_row(
+            str(tx.row_number),
+            tx.fecha.isoformat(),
+            tx.estado.value,
+            tx.tipo,
+            tx.detalles,
+            monto,
+            tx.corte,
+        )
+    console.print(table)
+
+
+def _build_ascii_bar(ratio: Decimal, width: int = 30) -> str:
+    clamped = min(Decimal("1"), max(Decimal("0"), ratio))
+    filled = int((clamped * Decimal(width)).to_integral_value(rounding=ROUND_HALF_UP))
+    return "█" * filled + "░" * (width - filled)
+
+
+def _render_progress_and_alerts(console: Console, evaluation: AlertEvaluation) -> None:
+    """Render progress bar toward $100 USD and trigger primary/secondary alerts."""
+    pct_num = (evaluation.progress_ratio * Decimal("100")).quantize(
+        Decimal("0.1"), rounding=ROUND_HALF_UP
+    )
+    bar = _build_ascii_bar(evaluation.progress_ratio)
+    rate_str = _format_rate_pct(evaluation.tasa)
+    comision_fmt = _format_usd(evaluation.comision_acumulada_usd)
+
+    progress_lines = [
+        f"[bold]{evaluation.corte}[/bold] (Tasa activa: [bold cyan]{rate_str}[/bold cyan])",
+        f"[{bar}] [bold]{pct_num}%[/bold] hacia {_format_usd(evaluation.threshold_usd)} USD",
+        (
+            f"Base Neta Trabajador: [bold]{evaluation.base_trabajador_pts:,}[/bold] / "
+            f"{evaluation.threshold_pts:,} pts "
+            f"({_format_usd(evaluation.base_trabajador_usd)} USD)"
+        ),
+        f"Comisión acumulada ({rate_str}): [bold green]{comision_fmt} USD[/bold green]",
+        (
+            f"Producción Neta Total (con bonos propios): "
+            f"{evaluation.produccion_total_pts:,} pts "
+            f"({_format_usd(evaluation.produccion_total_usd)} USD)"
+        ),
+    ]
+    console.print(
+        Panel(
+            "\n".join(progress_lines),
+            title="Progreso del Corte Pendiente",
+            border_style="blue",
+        )
+    )
+
+    if evaluation.worker_goal_reached:
+        alert_body = (
+            f"[bold green]¡META ALCANZADA EN {evaluation.corte.upper()}![/bold green]\n\n"
+            f"• Base Neta Trabajador: [bold]{evaluation.base_trabajador_pts:,} pts "
+            f"({_format_usd(evaluation.base_trabajador_usd)} USD)[/bold]\n"
+            f"• Comisión exacta ({rate_str}): "
+            f"[bold yellow]{comision_fmt} USD[/bold yellow]\n\n"
+            "Sugerencia: ejecute [bold cyan]uv run branded corte[/bold cyan] "
+            "para liquidar y abrir el siguiente corte."
+        )
+        console.print(
+            Panel(
+                alert_body,
+                title="ALERTA DE META (>= $100.00 USD BASE TRABAJADOR)",
+                border_style="bold green",
+            )
+        )
+    elif evaluation.total_only_reached:
+        faltante_pts = max(0, evaluation.threshold_pts - evaluation.base_trabajador_pts)
+        faltante_usd = Decimal(faltante_pts) / POINTS_PER_USD
+        secondary_body = (
+            "La [bold]Producción Neta Total[/bold] del corte ya alcanzó o superó la meta "
+            f"([bold]{evaluation.produccion_total_pts:,} pts / "
+            f"{_format_usd(evaluation.produccion_total_usd)} USD[/bold]) "
+            "gracias a los bonos propios,\n"
+            "pero la [bold]Base Neta Trabajador[/bold] se ubica aún en "
+            f"[bold]{evaluation.base_trabajador_pts:,} pts "
+            f"({_format_usd(evaluation.base_trabajador_usd)} USD)[/bold].\n"
+            f"Faltan [bold yellow]{faltante_pts:,} pts "
+            f"({_format_usd(faltante_usd)} USD)[/bold yellow] "
+            "de base trabajador para alcanzar los $100.00 USD del operador."
+        )
+        console.print(
+            Panel(
+                secondary_body,
+                title="Aviso Informativo: Meta Total vs Base Trabajador",
+                border_style="yellow",
+            )
+        )
+
+
+def _read_raw_input_via_editor(config: AppConfig) -> str:
+    """Open $VISUAL / $EDITOR / config.default_editor on an empty temp file."""
+    editor_raw = (
+        os.environ.get("VISUAL", "").strip()
+        or os.environ.get("EDITOR", "").strip()
+        or config.default_editor
+    )
+    cmd_parts = shlex.split(editor_raw, posix=(os.name != "nt"))
+    if os.name == "nt":
+        cmd_parts = [part.strip('"').strip("'") for part in cmd_parts]
+    if not cmd_parts:
+        cmd_parts = [config.default_editor]
+
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        suffix=".txt",
+        prefix="branded_paste_",
+        encoding="utf-8",
+        delete=False,
+    ) as tmp_file:
+        tmp_path = Path(tmp_file.name)
+
+    try:
+        completed = subprocess.run([*cmd_parts, str(tmp_path)], check=False)
+        if completed.returncode != 0:
+            msg = f"El editor {cmd_parts[0]!r} finalizó con código {completed.returncode}."
+            raise RuntimeError(msg)
+        return tmp_path.read_text(encoding="utf-8")
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _resolve_ambiguous_records(
+    console: Console,
+    prompter: _InteractivePrompter,
+    dedup: DeduplicationResult,
+) -> list[ParsedRecord] | None:
+    """Prompt HITL to include, omit, or review ambiguous records individually.
+
+    Returns list of accepted ambiguous records, or None if the user cancels the operation.
+    """
+    if not dedup.ambiguous_records:
+        return []
+
+    reason_msg = dedup.ambiguous_reason or "Registros requieren verificación manual."
+    console.print(
+        Panel(
+            f"[bold yellow]{reason_msg}[/bold yellow]",
+            title=f"Revisión Manual HITL ({len(dedup.ambiguous_records)} casos ambiguos)",
+            border_style="yellow",
+        )
+    )
+
+    amb_table = Table(title="Registros Ambiguos Detectados", border_style="yellow")
+    amb_table.add_column("#", justify="right")
+    amb_table.add_column("Fecha")
+    amb_table.add_column("Estado")
+    amb_table.add_column("Tipo")
+    amb_table.add_column("Detalles")
+    amb_table.add_column("Monto", justify="right")
+
+    for idx, rec in enumerate(dedup.ambiguous_records, start=1):
+        monto = (
+            _format_usd(rec.retiro_usd)
+            if rec.retiro_usd is not None
+            else f"{rec.puntos or 0:,} pts"
+        )
+        amb_table.add_row(
+            str(idx),
+            rec.fecha.isoformat(),
+            rec.estado.value,
+            rec.tipo,
+            rec.detalles,
+            monto,
+        )
+    console.print(amb_table)
+
+    while True:
+        choice = (
+            prompter.ask(
+                "[bold yellow]¿Cómo procesar los casos ambiguos?[/bold yellow] "
+                "[1=Incluir todos / 2=Omitir todos / 3=Revisar uno por uno / c=Cancelar]: "
+            )
+            .strip()
+            .lower()
+        )
+        if choice == "1":
+            return list(dedup.ambiguous_records)
+        if choice == "2":
+            return []
+        if choice == "c":
+            return None
+        if choice == "3":
+            accepted: list[ParsedRecord] = []
+            for idx, rec in enumerate(dedup.ambiguous_records, start=1):
+                ans = (
+                    prompter.ask(
+                        f"  ¿Incluir #{idx} ({rec.fecha.isoformat()} | {rec.tipo} | "
+                        f"{rec.puntos or 0} pts)? [s/N]: "
+                    )
+                    .strip()
+                    .lower()
+                )
+                if ans in ("s", "si", "sí", "y", "yes"):
+                    accepted.append(rec)
+            return accepted
+        console.print("[red]Opción no válida. Ingrese 1, 2, 3 o c.[/red]")
+
+
+def _resolve_rejected_records(
+    console: Console,
+    prompter: _InteractivePrompter,
+    candidates: Sequence[ParsedRecord],
+    existing: Sequence[StoredTransaction],
+) -> list[ParsedRecord]:
+    """Run assisted HITL classification for any REJECTED_PENDING records."""
+    resolved: list[ParsedRecord] = []
+
+    for rec in candidates:
+        if rec.estado != TransactionStatus.REJECTED_PENDING:
+            resolved.append(rec)
+            continue
+
+        suggestion = suggest_rejection_status(rec, existing, resolved)
+        default_opt = (
+            "1" if suggestion.suggested_status == TransactionStatus.REJECTED_REVERSAL else "2"
+        )
+        sug_label = suggestion.suggested_status.value
+
+        info_lines = [
+            (
+                f"Fecha rechazo: [bold]{rec.fecha.isoformat()}[/bold] | "
+                f"Puntos: [bold]{rec.puntos or 0} pts[/bold]"
+            ),
+            f"Detalles: {rec.detalles}",
+            f"Análisis historial: {suggestion.reason}",
+            f"Sugerencia automática: [bold cyan]{sug_label}[/bold cyan] (Opción {default_opt})",
+            "",
+            "  [1] Rejected (Reversión)   -> Descuenta puntos de la base del trabajador",
+            "  [2] Rejected (Sin crédito) -> Impacto 0 (nunca fue acreditada previamente)",
+        ]
+        console.print(
+            Panel(
+                "\n".join(info_lines),
+                title="Clasificación Asistida de Encuesta Rechazada (HITL)",
+                border_style="magenta",
+            )
+        )
+
+        while True:
+            raw_ans = prompter.ask(f"Seleccione clasificación [1/2, Enter={default_opt}]: ").strip()
+            selected = raw_ans or default_opt
+            if selected == "1":
+                resolved.append(rec.with_status(TransactionStatus.REJECTED_REVERSAL))
+                break
+            if selected == "2":
+                resolved.append(rec.with_status(TransactionStatus.REJECTED_NO_CREDIT))
+                break
+            console.print("[red]Ingrese 1 o 2 (o presione Enter para aceptar sugerencia).[/red]")
+
+    return resolved
+
+
+def _find_or_open_pending_cut(
+    cut_rates: Sequence[CutRateInfo],
+    default_new_rate: Decimal,
+) -> tuple[CutRateInfo, list[CutRateInfo]]:
+    """Return active pending cut and updated CutRateInfo list."""
+    cuts = list(cut_rates)
+    for cut in cuts:
+        if not cut.pagado:
+            return cut, cuts
+
+    next_num = (max(c.numero for c in cuts) + 1) if cuts else 1
+    next_rate = resolve_cut_rate(next_num, None, default_new_rate)
+    new_cut = CutRateInfo(
+        corte=format_cut_label(next_num, False),
+        numero=next_num,
+        pagado=False,
+        tasa=next_rate,
+    )
+    cuts.append(new_cut)
+    return new_cut, cuts
+
+
+def _render_balance_check(
+    console: Console,
+    theoretical_pts: int,
+    platform_pts: int,
+) -> None:
+    diff = platform_pts - theoretical_pts
+    diff_usd = Decimal(diff) / POINTS_PER_USD
+    theo_usd = Decimal(theoretical_pts) / POINTS_PER_USD
+    plat_usd = Decimal(platform_pts) / POINTS_PER_USD
+
+    if diff == 0:
+        console.print(
+            Panel(
+                f"[bold green]CUADRE EXACTO:[/bold green] Saldo teórico y plataforma coinciden en "
+                f"[bold]{theoretical_pts:,} pts ({_format_usd(theo_usd)} USD)[/bold].",
+                title="Conciliación de Saldo",
+                border_style="green",
+            )
+        )
+    else:
+        sign = "+" if diff > 0 else ""
+        console.print(
+            Panel(
+                f"Saldo Teórico Excel: [bold]{theoretical_pts:,} pts "
+                f"({_format_usd(theo_usd)} USD)[/bold]\n"
+                f"Saldo Plataforma:    [bold]{platform_pts:,} pts "
+                f"({_format_usd(plat_usd)} USD)[/bold]\n"
+                f"Diferencia detectada: [bold yellow]{sign}{diff:,} pts "
+                f"({_format_usd(diff_usd)} USD)[/bold yellow]",
+                title="Descuadre de Conciliación Detectado",
+                border_style="yellow",
+            )
+        )
+
+
+def cmd_cargar(
+    args: argparse.Namespace,
+    config: AppConfig,
+    console: Console,
+    prompter: _InteractivePrompter,
+    stdin_text: str | None = None,
+) -> int:
+    """Execute 'branded cargar' workflow."""
+    existing_txs, cut_rates = load_workbook_state(config.excel_path, config.default_commission_rate)
+    _render_anchor_table(console, existing_txs)
+
+    if args.file is not None:
+        file_path = Path(args.file)
+        if not file_path.exists():
+            console.print(f"[bold red]Error:[/bold red] Archivo no encontrado: {file_path}")
+            return 1
+        raw_text = file_path.read_text(encoding="utf-8")
+    elif stdin_text is not None:
+        raw_text = stdin_text
+    elif not sys.stdin.isatty():
+        raw_text = sys.stdin.read()
+    else:
+        try:
+            raw_text = _read_raw_input_via_editor(config)
+        except (OSError, RuntimeError) as exc:
+            console.print(f"[bold red]Error al abrir el editor:[/bold red] {exc}")
+            return 1
+
+    if not raw_text.strip():
+        console.print(
+            "[yellow]Entrada vacía; operación cancelada sin cambios en el Excel.[/yellow]"
+        )
+        return 0
+
+    anchor_date: date | None = existing_txs[-1].fecha if existing_txs else None
+    try:
+        parsed_records = parse_raw_transactions(raw_text, anchor_date=anchor_date)
+    except ParseError as exc:
+        console.print(
+            Panel(f"[bold red]{exc}[/bold red]", title="Error de Parseo", border_style="red")
+        )
+        return 1
+
+    if not parsed_records:
+        console.print("[yellow]No se encontraron transacciones válidas en la entrada.[/yellow]")
+        return 0
+
+    dedup = deduplicate_batch(parsed_records, existing_txs)
+
+    accepted_ambiguous = _resolve_ambiguous_records(console, prompter, dedup)
+    if accepted_ambiguous is None:
+        console.print("[yellow]Operación cancelada por el usuario.[/yellow]")
+        return 0
+
+    merged_candidates = sorted(
+        [*accepted_ambiguous, *dedup.new_records],
+        key=lambda r: r.fecha,
+    )
+    resolved_new = _resolve_rejected_records(console, prompter, merged_candidates, existing_txs)
+
+    # HITL Summary Barrier
+    summary_table = Table(title="Resumen de Deduplicación (Barrera HITL)", border_style="blue")
+    summary_table.add_column("Concepto")
+    summary_table.add_column("Cantidad", justify="right", style="bold")
+    summary_table.add_row("Total registros leídos", str(len(parsed_records)))
+    summary_table.add_row("Omitidos Capa 1 (intra-pegado)", str(len(dedup.layer1_omitted)))
+    summary_table.add_row("Omitidos Capa 2 (solapamiento Excel)", str(len(dedup.layer2_omitted)))
+    summary_table.add_row(
+        "Casos ambiguos aceptados manualmente",
+        f"{len(accepted_ambiguous)} / {len(dedup.ambiguous_records)}",
+    )
+    summary_table.add_row(
+        "Filas nuevas listas para insertar",
+        f"[green]{len(resolved_new)}[/green]",
+    )
+    summary_table.add_row("Estrategia utilizada", dedup.strategy_used)
+    console.print(summary_table)
+
+    if dedup.anchor_matched and dedup.strategy_used == "tail_anchor":
+        console.print(
+            f"[dim]Ancla contigua diversa verificada en cola de Excel: "
+            f"{len(dedup.anchor_matched)} filas (filas Excel "
+            f"{dedup.anchor_matched[0].row_number}..{dedup.anchor_matched[-1].row_number}).[/dim]"
+        )
+
+    if not resolved_new:
+        console.print(
+            "[bold yellow]No hay filas nuevas por insertar; "
+            "el archivo Excel no fue modificado.[/bold yellow]"
+        )
+        if existing_txs:
+            summaries = summarize_cuts(existing_txs, cut_rates)
+            conciliation = compute_conciliation(summaries)
+            if args.saldo is not None:
+                _render_balance_check(console, conciliation.saldo_teorico_pts, int(args.saldo))
+            pending_summaries = [s for s in summaries if "Pendiente" in s.corte]
+            if pending_summaries:
+                alert_eval = evaluate_threshold_alert(
+                    pending_summaries[-1], config.alert_threshold_usd
+                )
+                _render_progress_and_alerts(console, alert_eval)
+        return 0
+
+    preview_table = Table(title="Vista Previa de Filas Nuevas a Guardar", border_style="green")
+    preview_table.add_column("#", justify="right", style="dim")
+    preview_table.add_column("Fecha")
+    preview_table.add_column("Estado")
+    preview_table.add_column("Tipo", style="cyan")
+    preview_table.add_column("Detalles")
+    preview_table.add_column("Monto", justify="right")
+
+    for idx, rec in enumerate(resolved_new, start=1):
+        monto = (
+            _format_usd(rec.retiro_usd)
+            if rec.retiro_usd is not None
+            else f"{rec.puntos or 0:,} pts"
+        )
+        preview_table.add_row(
+            str(idx),
+            rec.fecha.isoformat(),
+            rec.estado.value,
+            rec.tipo,
+            rec.detalles,
+            monto,
+        )
+    console.print(preview_table)
+
+    confirm = (
+        prompter.ask(
+            f"[bold green]¿Confirmar escritura de {len(resolved_new)} filas en "
+            f"{config.excel_path.name}?[/bold green] [s/N]: "
+        )
+        .strip()
+        .lower()
+    )
+    if confirm not in ("s", "si", "sí", "y", "yes"):
+        console.print("[yellow]Escritura cancelada; el archivo Excel permanece intacto.[/yellow]")
+        return 0
+
+    pending_cut, updated_cuts = _find_or_open_pending_cut(cut_rates, config.default_commission_rate)
+    start_row = len(existing_txs) + 2
+    txs_to_append = [
+        StoredTransaction(
+            row_number=start_row + offset,
+            fecha=rec.fecha,
+            estado=rec.estado,
+            tipo=rec.tipo,
+            detalles=rec.detalles,
+            puntos=rec.puntos,
+            retiro_usd=rec.retiro_usd,
+            corte=pending_cut.corte,
+            pago_corte_usd=None,
+        )
+        for offset, rec in enumerate(resolved_new)
+    ]
+
+    backup_path = append_transactions(
+        config.excel_path,
+        config.backup_dir,
+        txs_to_append,
+        updated_cuts,
+    )
+    if backup_path is not None:
+        console.print(f"[dim]Respaldo creado en: {backup_path}[/dim]")
+    console.print(
+        f"[bold green]Se guardaron {len(txs_to_append)} transacciones en "
+        f"{config.excel_path.name} ({pending_cut.corte}).[/bold green]"
+    )
+
+    final_txs, final_cuts = load_workbook_state(config.excel_path, config.default_commission_rate)
+    summaries = summarize_cuts(final_txs, final_cuts)
+    conciliation = compute_conciliation(summaries)
+
+    if args.saldo is not None:
+        _render_balance_check(console, conciliation.saldo_teorico_pts, int(args.saldo))
+
+    pending_summary = next(
+        (s for s in summaries if s.corte == pending_cut.corte),
+        summaries[-1],
+    )
+    alert_eval = evaluate_threshold_alert(pending_summary, config.alert_threshold_usd)
+    _render_progress_and_alerts(console, alert_eval)
+    return 0
+
+
+def _render_corte_breakdown(
+    console: Console,
+    transactions: Sequence[StoredTransaction],
+    cut_rates: Sequence[CutRateInfo],
+    pending_summary: CutSummary,
+) -> None:
+    """Render daily and category breakdown for the active pending cut."""
+    daily_rows = [
+        d
+        for d in build_daily_breakdowns(transactions, cut_rates)
+        if d.corte == pending_summary.corte
+    ]
+    day_table = Table(
+        title=f"Desglose Diario — {pending_summary.corte}",
+        border_style="cyan",
+    )
+    day_table.add_column("Fecha", style="bold")
+    day_table.add_column("Encuestas", justify="right")
+    day_table.add_column("Pts Enc.", justify="right")
+    day_table.add_column("No Calif.", justify="right")
+    day_table.add_column("Pts NC", justify="right")
+    day_table.add_column("Perfil/Poll", justify="right")
+    day_table.add_column("Revers.", justify="right")
+    day_table.add_column("Base Trab.", justify="right", style="bold")
+    day_table.add_column("Comisión USD", justify="right", style="green")
+
+    for d in daily_rows:
+        day_table.add_row(
+            d.fecha.isoformat(),
+            str(d.cant_encuestas),
+            f"{d.pts_encuestas:,}",
+            str(d.cant_no_calif),
+            f"{d.pts_no_calif:,}",
+            f"{d.pts_perfil_poll_quick:,}",
+            f"{d.reversiones_pts:,}",
+            f"{d.total_base_trabajador_pts:,}",
+            _format_usd(d.comision_dia_usd),
+        )
+    console.print(day_table)
+
+    cat_pts: Counter[Category] = Counter()
+    cat_cnt: Counter[Category] = Counter()
+    for tx in transactions:
+        if tx.corte != pending_summary.corte:
+            continue
+        cat, _ = classify_transaction(tx.estado, tx.tipo)
+        cat_cnt[cat] += 1
+        cat_pts[cat] += tx.puntos or 0
+
+    cat_table = Table(
+        title=f"Resumen por Categoría — {pending_summary.corte}",
+        border_style="blue",
+    )
+    cat_table.add_column("Categoría / Concepto")
+    cat_table.add_column("Cant.", justify="right")
+    cat_table.add_column("Puntos / Monto", justify="right", style="bold")
+
+    cat_table.add_row(
+        "Encuestas aprobadas",
+        str(cat_cnt[Category.SURVEY]),
+        f"{cat_pts[Category.SURVEY]:,} pts",
+    )
+    cat_table.add_row(
+        "No calificadas (Gift / Survey OQ)",
+        str(cat_cnt[Category.DISQUALIFIED]),
+        f"{cat_pts[Category.DISQUALIFIED]:,} pts",
+    )
+    cat_table.add_row(
+        "Perfil / Poll / Quick",
+        str(cat_cnt[Category.PROFILE_POLL_QUICK]),
+        f"{cat_pts[Category.PROFILE_POLL_QUICK]:,} pts",
+    )
+    cat_table.add_row(
+        "Reversiones (descuento)",
+        str(cat_cnt[Category.REVERSAL]),
+        f"{pending_summary.reversiones_pts:,} pts",
+    )
+    cat_table.add_row(
+        "[bold]Base Neta Trabajador[/bold]",
+        "—",
+        f"[bold]{pending_summary.base_neta_trabajador_pts:,} pts[/bold]",
+    )
+    cat_table.add_row(
+        f"[bold green]Comisión Exacta ({_format_rate_pct(pending_summary.tasa)})[/bold green]",
+        "—",
+        f"[bold green]{_format_usd(pending_summary.comision_calculada_usd)} USD[/bold green]",
+    )
+    console.print(cat_table)
+
+    own_lines = [
+        f"• Bonos Semanales / Ranking (propios): [bold]{pending_summary.bonos_pts:,} pts[/bold]",
+        f"• Rechazadas Sin Crédito (impacto 0): {pending_summary.rechazadas_sin_credito_pts:,} pts",
+        (
+            f"• Producción Neta Total del Corte: [bold]{pending_summary.produccion_neta_pts:,} pts "
+            f"({_format_usd(pending_summary.produccion_neta_usd)} USD)[/bold]"
+        ),
+        f"• Retiros Realizados en el Corte: {_format_usd(pending_summary.retiros_usd)} USD",
+        (
+            "• Ganancia Neta Propia Estimada: "
+            f"[bold cyan]{_format_usd(pending_summary.ganancia_neta_propia_usd)} USD[/bold cyan]"
+        ),
+    ]
+    console.print(
+        Panel(
+            "\n".join(own_lines),
+            title="Conceptos Propios / Excluidos de Base Trabajador",
+            border_style="magenta",
+        )
+    )
+
+
+def cmd_corte(
+    config: AppConfig,
+    console: Console,
+    prompter: _InteractivePrompter,
+) -> int:
+    """Execute 'branded corte' settlement workflow."""
+    if not config.excel_path.exists():
+        console.print(
+            Panel(
+                f"No existe el archivo Excel en {config.excel_path}.",
+                title="Sin Libro Contable",
+                border_style="red",
+            )
+        )
+        return 1
+
+    transactions, cut_rates = load_workbook_state(config.excel_path, config.default_commission_rate)
+    pending_cuts = [c for c in cut_rates if not c.pagado]
+    if not pending_cuts:
+        console.print(
+            Panel(
+                "No existe ningún corte en estado (Pendiente) por liquidar.",
+                title="Sin Corte Pendiente",
+                border_style="yellow",
+            )
+        )
+        return 1
+
+    active_cut = pending_cuts[-1]
+    summaries = summarize_cuts(transactions, cut_rates)
+    pending_summary = next(s for s in summaries if s.corte == active_cut.corte)
+
+    if pending_summary.registros < 1:
+        console.print(
+            Panel(
+                f"El corte [bold]{active_cut.corte}[/bold] tiene "
+                "[bold]0 transacciones[/bold] registradas.\n"
+                "Cargue transacciones con [cyan]branded cargar[/cyan] "
+                "antes de ejecutar un cierre de corte.",
+                title="Corte Vacío — Cierre Bloqueado",
+                border_style="yellow",
+            )
+        )
+        return 1
+
+    _render_corte_breakdown(console, transactions, cut_rates, pending_summary)
+
+    exact_rounded = pending_summary.comision_calculada_usd.quantize(
+        TWO_PLACES, rounding=ROUND_HALF_UP
+    )
+    while True:
+        raw_amount = prompter.ask(
+            f"Ingrese monto real pagado en USD [Enter para exacto {_format_usd(exact_rounded)}]: "
+        ).strip()
+        if not raw_amount:
+            pago_real_usd = exact_rounded
+            break
+        try:
+            parsed_amt = parse_decimal_strict(raw_amount).quantize(
+                TWO_PLACES, rounding=ROUND_HALF_UP
+            )
+        except ValueError as exc:
+            console.print(f"[red]{exc}[/red]")
+            continue
+
+        if parsed_amt <= Decimal("0"):
+            console.print("[red]El monto pagado debe ser mayor que $0.00 USD.[/red]")
+            continue
+        pago_real_usd = parsed_amt
+        break
+
+    bono_extra = pago_real_usd - pending_summary.comision_calculada_usd
+    closed_label = format_cut_label(active_cut.numero, True)
+    rate_label = _format_rate_pct(active_cut.tasa)
+    console.print(
+        Panel(
+            f"Corte a cerrar: [bold]{active_cut.corte}[/bold] -> "
+            f"[bold green]{closed_label}[/bold green]\n"
+            f"Comisión Calculada ({rate_label}): "
+            f"{_format_usd(pending_summary.comision_calculada_usd)} USD\n"
+            f"Pago Real a Registrar: [bold yellow]{_format_usd(pago_real_usd)} USD[/bold yellow]\n"
+            "Bono Motivacional / Extra Otorgado (informativo, no descontable): "
+            f"{_format_usd(bono_extra)} USD",
+            title="Confirmación de Liquidación de Corte",
+            border_style="green",
+        )
+    )
+
+    confirm = prompter.ask("¿Confirmar cierre y liquidación del corte? [s/N]: ").strip().lower()
+    if confirm not in ("s", "si", "sí", "y", "yes"):
+        console.print("[yellow]Liquidación cancelada; el libro permanece sin cambios.[/yellow]")
+        return 0
+
+    backup_path = close_pending_cut(
+        config.excel_path,
+        config.backup_dir,
+        active_cut.corte,
+        pago_real_usd,
+        config.default_commission_rate,
+    )
+    next_cut_num = active_cut.numero + 1
+    next_rate = resolve_cut_rate(next_cut_num, None, config.default_commission_rate)
+    if backup_path is not None:
+        console.print(f"[dim]Respaldo creado en: {backup_path}[/dim]")
+    console.print(
+        Panel(
+            f"• [bold green]{closed_label}[/bold green] cerrado con pago "
+            f"{_format_usd(pago_real_usd)} USD.\n"
+            f"• Habilitado [bold cyan]{format_cut_label(next_cut_num, False)}[/bold cyan] "
+            f"con tasa activa del [bold]{_format_rate_pct(next_rate)}[/bold].",
+            title="Corte Liquidado Exitosamente",
+            border_style="bold green",
+        )
+    )
+    return 0
+
+
+def cmd_estado(config: AppConfig, console: Console) -> int:
+    """Execute read-only 'branded estado' overview."""
+    if not config.excel_path.exists():
+        console.print(
+            Panel(
+                f"Aún no existe el archivo {config.excel_path.name}. "
+                "Ejecute [cyan]branded cargar[/cyan] para inicializarlo.",
+                title="Estado del Libro",
+                border_style="yellow",
+            )
+        )
+        return 0
+
+    transactions, cut_rates = load_workbook_state(config.excel_path, config.default_commission_rate)
+    summaries = summarize_cuts(transactions, cut_rates)
+    conciliation = compute_conciliation(summaries)
+
+    pending_cuts = [c for c in cut_rates if not c.pagado]
+    if pending_cuts:
+        pending_name = pending_cuts[-1].corte
+        pending_summary = next(s for s in summaries if s.corte == pending_name)
+        alert_eval = evaluate_threshold_alert(pending_summary, config.alert_threshold_usd)
+        _render_progress_and_alerts(console, alert_eval)
+    else:
+        console.print(
+            Panel(
+                "Todos los cortes registrados se encuentran en estado (Pagado).",
+                title="Estado de Cortes",
+                border_style="green",
+            )
+        )
+
+    concil_lines = [
+        (
+            "Producción Neta Acumulada: "
+            f"[bold]{conciliation.produccion_neta_acumulada_pts:,} pts[/bold]"
+        ),
+        f"Retiros Realizados:        [bold]{conciliation.retiros_realizados_pts:,} pts[/bold]",
+        (
+            f"Saldo Teórico Restante:    [bold cyan]{conciliation.saldo_teorico_pts:,} pts "
+            f"({_format_usd(conciliation.saldo_teorico_usd)} USD)[/bold cyan]"
+        ),
+        (
+            f"Bonos Motivacionales Otorgados (informativo): "
+            f"{_format_usd(conciliation.bonos_motivacionales_usd)} USD"
+        ),
+    ]
+    console.print(
+        Panel(
+            "\n".join(concil_lines),
+            title="Conciliación de Saldo Teórico en Plataforma",
+            border_style="cyan",
+        )
+    )
+    _render_anchor_table(console, transactions)
+    return 0
+
+
+def cmd_auditar(args: argparse.Namespace, config: AppConfig, console: Console) -> int:
+    """Execute read-only 'branded auditar' validation."""
+    if not config.excel_path.exists():
+        console.print(f"[bold red]Error:[/bold red] No existe el archivo {config.excel_path}.")
+        return 1
+
+    platform_pts: int | None = int(args.saldo_actual) if args.saldo_actual is not None else None
+    report = audit_workbook(
+        config.excel_path,
+        config.default_commission_rate,
+        platform_balance_pts=platform_pts,
+    )
+
+    schema_label = (
+        "[green]Migrado (tasas dinámicas por corte + DAG acíclico)[/green]"
+        if report.schema_migrated
+        else "[yellow]Legado (50 % fijo previo a migración)[/yellow]"
+    )
+    err_label = (
+        "[bold green]0 errores[/bold green]"
+        if not report.formula_errors
+        else f"[bold red]{len(report.formula_errors)} errores[/bold red]"
+    )
+    unclass_label = (
+        "[bold green]0 filas[/bold green]"
+        if not report.unclassified_rows
+        else (
+            f"[bold red]{len(report.unclassified_rows)} filas "
+            f"({report.unclassified_rows})[/bold red]"
+        )
+    )
+    theo_usd = Decimal(report.theoretical_balance_pts) / POINTS_PER_USD
+
+    audit_table = Table(
+        title=f"Auditoría de Integridad — {config.excel_path.name}",
+        border_style="blue",
+    )
+    audit_table.add_column("Verificación")
+    audit_table.add_column("Resultado")
+    audit_table.add_row("Esquema del libro", schema_label)
+    audit_table.add_row("Integridad de fórmulas y referencias", err_label)
+    audit_table.add_row("Filas sin clasificar ('Otro')", unclass_label)
+    audit_table.add_row(
+        "Tasa de descalificación global",
+        (
+            f"{report.disqualification_rate_pct}% "
+            f"({report.total_disqualified} no calif. / "
+            f"{report.total_surveys + report.total_disqualified} intentos)"
+        ),
+    )
+    audit_table.add_row(
+        "Saldo teórico en plataforma",
+        f"{report.theoretical_balance_pts:,} pts ({_format_usd(theo_usd)} USD)",
+    )
+    console.print(audit_table)
+
+    if report.formula_errors:
+        console.print(
+            Panel(
+                "\n".join(f"• {err}" for err in report.formula_errors),
+                title="Errores Estructurales / Fórmulas",
+                border_style="red",
+            )
+        )
+
+    if report.structural_warnings:
+        console.print(
+            Panel(
+                "\n".join(f"• {warn}" for warn in report.structural_warnings),
+                title="Avisos Estructurales",
+                border_style="yellow",
+            )
+        )
+
+    if platform_pts is not None:
+        _render_balance_check(console, report.theoretical_balance_pts, platform_pts)
+
+    has_balance_mismatch = report.balance_diff_pts not in (None, 0)
+    if report.formula_errors or report.unclassified_rows or has_balance_mismatch:
+        return 1
+    return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build CLI argument parser with cargar, corte, estado, and auditar subcommands."""
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--config",
+        type=str,
+        default=None,
+        help="Ruta opcional al archivo config.json.",
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="branded",
+        description=(
+            "CLI contable local para Branded Surveys: carga con deduplicación en 2 capas, "
+            "liquidación de cortes (50% / 55%) y libro .xlsx compatible con Google Sheets."
+        ),
+        parents=[common],
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    p_cargar = subparsers.add_parser(
+        "cargar",
+        parents=[common],
+        help="Carga y deduplica transacciones desde nano/$EDITOR, archivo o stdin.",
+    )
+    p_cargar.add_argument(
+        "--file",
+        type=str,
+        default=None,
+        help="Ruta de archivo de texto con registros copiados desde Branded Surveys.",
+    )
+    p_cargar.add_argument(
+        "--saldo",
+        type=int,
+        default=None,
+        help="Saldo visible actual en puntos en Branded Surveys para verificar cuadre.",
+    )
+
+    subparsers.add_parser(
+        "corte",
+        parents=[common],
+        help="Liquida el corte pendiente, registra el pago real y habilita el siguiente corte.",
+    )
+
+    subparsers.add_parser(
+        "estado",
+        parents=[common],
+        help="Vista rápida de solo lectura (progreso hacia $100, saldo teórico y últimas 3 filas).",
+    )
+
+    p_auditar = subparsers.add_parser(
+        "auditar",
+        parents=[common],
+        help="Valida integridad de fórmulas, categorías, tasa de descalificación y saldo.",
+    )
+    p_auditar.add_argument(
+        "--saldo-actual",
+        type=int,
+        default=None,
+        help="Saldo actual en puntos en Branded Surveys para auditar conciliación.",
+    )
+
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    console: Console | None = None,
+    prompt_fn: PromptFunc | None = None,
+    stdin_text: str | None = None,
+) -> int:
+    """CLI entry point returning POSIX exit code."""
+    active_console = console if console is not None else Console()
+    parser = build_arg_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    cfg_arg: str | None = getattr(args, "config", None)
+    cfg_path = Path(cfg_arg) if cfg_arg is not None else None
+    try:
+        config = load_app_config(cfg_path)
+    except (OSError, ValueError) as exc:
+        active_console.print(f"[bold red]Error de configuración:[/bold red] {exc}")
+        return 1
+
+    prompter = _InteractivePrompter(active_console, custom_prompt=prompt_fn)
+    try:
+        if args.command == "cargar":
+            return cmd_cargar(args, config, active_console, prompter, stdin_text=stdin_text)
+        if args.command == "corte":
+            return cmd_corte(config, active_console, prompter)
+        if args.command == "estado":
+            return cmd_estado(config, active_console)
+        if args.command == "auditar":
+            return cmd_auditar(args, config, active_console)
+        parser.print_help()
+        return 1
+    except KeyboardInterrupt:
+        active_console.print("\n[yellow]Operación interrumpida por el usuario.[/yellow]")
+        return 130
+    finally:
+        prompter.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

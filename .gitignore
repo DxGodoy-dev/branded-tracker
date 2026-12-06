@@ -1,0 +1,21 @@
+# Entornos virtuales y caché de Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Empaquetado
+dist/
+build/
+*.egg-info/
+
+# Respaldos locales, temporales atómicos y datos operativos locales
+.backups/
+.*.tmp
+*.tmp

@@ -1,0 +1,7 @@
+{
+  "excel_path": "Control_Ganancias_Branded_Surveys.xlsx",
+  "backup_dir": ".backups",
+  "default_commission_rate": "0.55",
+  "alert_threshold_usd": "100.00",
+  "default_editor": "nano"
+}

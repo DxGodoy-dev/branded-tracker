@@ -1,0 +1,87 @@
+# `branded-tracker`
+
+CLI en Python (gestionada con `uv`) para automatizar el registro contable, deduplicación determinística en 2 capas, actualización local en `.xlsx` (**100 % compatible con Google Sheets**, sin APIs externas) y liquidación de cortes de pago para operaciones en **Branded Surveys**.
+
+---
+
+## Características Principales
+
+- **Cero pérdida de precisión monetaria:** Todos los cálculos de dinero, tasas y conciliación operan estrictamente con `Decimal` (`0` uso de `float`).
+- **Entrada ágil desde terminal:** Soporta apertura directa en `nano` (`$EDITOR`), lectura desde archivo (`--file`) o tubería (`stdin`), limpiando encabezados intercalados, artefactos `info-blue`, separadores mixtos (`\t` / espacios) y registros multilínea `Rejected` partidos en `Taken On <Mes Dia>`.
+- **Deduplicación determinística en 2 capas con protección de ráfagas:**
+  - **Capa 1 (Intra-pegado):** Recorta páginas repetidas o solapamientos diversos entre bloques separados por encabezados, protegiendo ráfagas idénticas (`Gift 2 Points`).
+  - **Capa 2 (Contra `.xlsx`):** Anclaje contiguo sobre la cola del Excel exigiendo longitud mínima `L >= 2` **y** diversidad mínima de 2 huellas distintas (`len(set(anchor_keys)) >= 2`), evitando omisiones silenciosas cuando la cola termina en ráfagas homogéneas.
+- **Protección de tasas históricas y grafo acíclico en Google Sheets:**
+  - Conserva la tasa del **50 %** en `Corte 1` y `Corte 2`, aplicando **55 %** (configurable en `config.json`) a partir del `Corte 3` en adelante.
+  - Fórmulas estándar (`IF`, `OR`, `IFERROR`, `SUMIFS`, `COUNTIFS`, `INDEX`, `MATCH`) con rango `INDEX/MATCH` estrictamente acotado a los cortes reales (`$2:${t-1}`) y `Resumen!K` desacoplado (`=(I{r}/100)*J{r}`) para cero referencias circulares.
+- **Persistencia segura:** Respaldo automático con timestamp en `.backups/` y escritura atómica POSIX en el mismo directorio del `.xlsx` (`os.replace` sin errores `EXDEV` en contenedores Linux/Crostini).
+
+---
+
+## Instalación Rápida (Linux / Crostini)
+
+```bash
+uv sync
+uv run branded --help
+```
+
+---
+
+## Configuración (`config.json`)
+
+Por defecto se lee `config.json` en el directorio de trabajo (o mediante `--config <ruta>`):
+
+```json
+{
+  "excel_path": "Control_Ganancias_Branded_Surveys.xlsx",
+  "backup_dir": ".backups",
+  "default_commission_rate": "0.55",
+  "alert_threshold_usd": "100.00",
+  "default_editor": "nano"
+}
+```
+
+> Se respeta la variable de entorno `$VISUAL` / `$EDITOR` si está definida; en caso contrario se utiliza `default_editor` (`nano`).
+
+---
+
+## Uso Operativo Diario
+
+### 1. Consultar estado actual (solo lectura)
+```bash
+uv run branded estado
+```
+Muestra el progreso del corte pendiente hacia `$100.00 USD`, comisión acumulada, saldo teórico en plataforma y las últimas 3 filas registradas como referencia de anclaje.
+
+### 2. Cargar nuevas transacciones desde Branded Surveys
+```bash
+# Abre nano sobre un archivo temporal vacío para pegar bloques copiados
+uv run branded cargar
+
+# Opcional: desde archivo y verificando saldo actual en puntos de la plataforma
+uv run branded cargar --file lote.txt --saldo 1532
+```
+Incluye detección asistida de rechazos (`Rejected (Reversión)` vs `Rejected (Sin crédito)`), tabla resumen HITL antes de guardar y alerta automática al alcanzar `10,000 pts ($100.00 USD)`.
+
+### 3. Liquidar y cerrar un corte pendiente
+```bash
+uv run branded corte
+```
+Presenta desglose diario y por categoría del corte pendiente, solicita el monto real pagado (`Enter` para comisión exacta o monto personalizado registrando diferencia informativa en `Bono Motivacional / Extra Otorgado`), marca el corte como `(Pagado)` y habilita automáticamente el siguiente corte `(Pendiente)`.
+
+### 4. Auditar integridad del libro `.xlsx` (solo lectura)
+```bash
+uv run branded auditar --saldo-actual 1532
+```
+Valida estructura de las 3 pestañas (`Transacciones`, `Desglose Diario`, `Resumen de Cortes y Pagos`), ausencia de errores de fórmula o rangos circulares, filas sin clasificar, tasa de descalificación y cuadre exacto contra el saldo visible en Branded Surveys.
+
+---
+
+## Desarrollo y Calidad
+
+```bash
+uv run ruff check src tests
+uv run ruff format --check src tests
+uv run mypy --strict src tests
+uv run pytest -v --cov=branded_tracker
+```
