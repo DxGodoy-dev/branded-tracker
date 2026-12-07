@@ -35,17 +35,20 @@ Por defecto se lee `config.json` en el directorio de trabajo (o mediante `--conf
 {
   "excel_path": "Control_Ganancias_Branded_Surveys.xlsx",
   "backup_dir": ".backups",
+  "reports_dir": "reports",
   "default_commission_rate": "0.55",
   "alert_threshold_usd": "100.00",
   "default_editor": "nano"
 }
 ```
 
-> Se respeta la variable de entorno `$VISUAL` / `$EDITOR` si está definida; en caso contrario se utiliza `default_editor` (`nano`).
+> Se respeta la variable de entorno `$VISUAL` / `$EDITOR` si está definida; en caso contrario se utiliza `default_editor` (`nano`). `reports_dir` es opcional (por defecto `reports/`).
 
 ---
 
 ## Uso Operativo Diario
+
+Ejecute `uv run branded --help` (o `uv run branded <subcomando> --help`) para consultar la ayuda enriquecida en terminal con todos los flags y ejemplos prácticos.
 
 ### 1. Consultar estado actual (solo lectura)
 ```bash
@@ -61,15 +64,30 @@ uv run branded cargar
 # Opcional: desde archivo y verificando saldo actual en puntos de la plataforma
 uv run branded cargar --file lote.txt --saldo 1532
 ```
-Incluye detección asistida de rechazos (`Rejected (Reversión)` vs `Rejected (Sin crédito)`), tabla resumen HITL antes de guardar y alerta automática al alcanzar `10,000 pts ($100.00 USD)`.
+Incluye detección asistida de rechazos (`Rejected (Reversión)` vs `Rejected (Sin crédito)`), prompts interactivos con opciones explícitas y validación tolerante (`[s/N, Enter=No]`), conciliación opcional post-carga, tabla resumen HITL antes de guardar y alerta automática al alcanzar `10,000 pts ($100.00 USD)`.
 
-### 3. Liquidar y cerrar un corte pendiente
+### 3. Reporte diario operativo del trabajador (`branded diario`)
+```bash
+# Por defecto: muestra el corte (Pendiente) activo y exporta .txt sin ANSI en reports/
+uv run branded diario
+
+# Filtros disponibles (mutuamente excluyentes)
+uv run branded diario --dia ayer
+uv run branded diario --semana actual
+uv run branded diario --semana 2026-W49
+uv run branded diario --mes 2026-12 --no-guardar
+uv run branded diario --desde 2026-11-26 --hasta 2026-12-04
+uv run branded diario --todo
+```
+Muestra únicamente la **producción base del trabajador** (excluye `Withdrawal`, bonos `Elite Badge Bonus` / `Elite Survey Bonus` / `Leaderboard` y `Rejected (Sin crédito)`), desglosando encuestas completadas, no calificadas (`Gift` / `Survey OQ`), `Profile Survey` / `Poll` / `Quick Question`, reversiones, **Total Base del Día**, **Equivalente USD** (`pts / 100`) y **% Descalificación**. Guarda automáticamente un `.txt` limpio con timestamp en `reports_dir` (salvo `--no-guardar` o si el filtro tiene 0 registros).
+
+### 4. Liquidar y cerrar un corte pendiente
 ```bash
 uv run branded corte
 ```
 Presenta desglose diario y por categoría del corte pendiente, solicita el monto real pagado (`Enter` para comisión exacta o monto personalizado registrando diferencia informativa en `Bono Motivacional / Extra Otorgado`), marca el corte como `(Pagado)` y habilita automáticamente el siguiente corte `(Pendiente)`.
 
-### 4. Auditar integridad del libro `.xlsx` (solo lectura)
+### 5. Auditar integridad del libro `.xlsx` (solo lectura)
 ```bash
 uv run branded auditar --saldo-actual 1532
 ```

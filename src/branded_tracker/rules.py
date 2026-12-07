@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import calendar
 import re
 from collections import Counter
 from collections.abc import Sequence
-from datetime import date
+from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
 from branded_tracker.models import (
@@ -19,10 +20,14 @@ from branded_tracker.models import (
     CutRateInfo,
     CutSummary,
     DailyBreakdown,
+    DateFilterMode,
+    DateFilterSpec,
     ParsedRecord,
     RejectionSuggestion,
     StoredTransaction,
     TransactionStatus,
+    WorkerDailyReport,
+    WorkerDailyRow,
     WorkerImpact,
 )
 from branded_tracker.parser import infer_taken_on_date
@@ -444,6 +449,31 @@ def evaluate_threshold_alert(
     )
 
 
+_ISO_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_WEEK_RE = re.compile(r"^(\d{4})-[Ww](\d{1,2})$")
+_ISO_MONTH_RE = re.compile(r"^(\d{4})-(\d{2})$")
+_SLUG_UNSAFE_RE = re.compile(r"[^a-z0-9_-]+")
+_SLUG_MULTI_UNDER_RE = re.compile(r"_+")
+
+
+def _sanitize_slug(value: str) -> str:
+    """Normalize a filter label into a safe filename slug containing only [a-z0-9_-]."""
+    lowered = value.strip().lower()
+    replaced = _SLUG_UNSAFE_RE.sub("_", lowered)
+    collapsed = _SLUG_MULTI_UNDER_RE.sub("_", replaced).strip("_-")
+    return collapsed or "filtro"
+
+
+def _calc_disqualification_pct(cant_encuestas: int, cant_no_calif: int) -> Decimal:
+    """Compute disqualification percentage safely guarding against zero attempts."""
+    attempts = cant_encuestas + cant_no_calif
+    if attempts == 0:
+        return Decimal("0.00")
+    return (Decimal(cant_no_calif) * Decimal("100") / Decimal(attempts)).quantize(
+        TWO_PLACES, rounding=ROUND_HALF_UP
+    )
+
+
 def compute_disqualification_metrics(
     transactions: Sequence[StoredTransaction],
 ) -> tuple[int, int, Decimal]:
@@ -455,10 +485,309 @@ def compute_disqualification_metrics(
 
     surveys = counts[Category.SURVEY]
     disq = counts[Category.DISQUALIFIED]
-    attempts = surveys + disq
-    if attempts == 0:
-        return 0, 0, Decimal("0.00")
-    pct = (Decimal(disq) * Decimal("100") / Decimal(attempts)).quantize(
-        TWO_PLACES, rounding=ROUND_HALF_UP
+    return surveys, disq, _calc_disqualification_pct(surveys, disq)
+
+
+def _parse_day_arg(raw: str, today: date) -> date:
+    """Parse 'hoy', 'ayer', or strict YYYY-MM-DD date string."""
+    cleaned = raw.strip()
+    lowered = cleaned.lower()
+    if lowered == "hoy":
+        return today
+    if lowered == "ayer":
+        return today - timedelta(days=1)
+    if not _ISO_DAY_RE.match(cleaned):
+        msg = f"Fecha inválida: {raw!r}. Use formato YYYY-MM-DD, 'hoy' o 'ayer'."
+        raise ValueError(msg)
+    try:
+        return date.fromisoformat(cleaned)
+    except ValueError as exc:
+        msg = f"Fecha de calendario inexistente: {raw!r}."
+        raise ValueError(msg) from exc
+
+
+def _resolve_week_bounds(raw: str, today: date) -> tuple[int, int, date, date]:
+    """Parse 'actual', 'anterior', YYYY-Www, or YYYY-MM-DD into (iso_y, iso_w, mon, sun)."""
+    cleaned = raw.strip()
+    lowered = cleaned.lower()
+    if lowered == "actual":
+        iso_year, iso_week, _ = today.isocalendar()
+    elif lowered == "anterior":
+        iso_year, iso_week, _ = (today - timedelta(days=7)).isocalendar()
+    elif (week_match := _ISO_WEEK_RE.match(cleaned)) is not None:
+        iso_year = int(week_match.group(1))
+        iso_week = int(week_match.group(2))
+    elif _ISO_DAY_RE.match(cleaned):
+        try:
+            dt = date.fromisoformat(cleaned)
+        except ValueError as exc:
+            msg = f"Fecha inválida para semana: {raw!r}."
+            raise ValueError(msg) from exc
+        iso_year, iso_week, _ = dt.isocalendar()
+    else:
+        msg = (
+            f"Semana inválida: {raw!r}. Use YYYY-Www (ej. 2026-W49), "
+            "'actual', 'anterior' o una fecha YYYY-MM-DD."
+        )
+        raise ValueError(msg)
+
+    try:
+        monday = date.fromisocalendar(iso_year, iso_week, 1)
+        sunday = date.fromisocalendar(iso_year, iso_week, 7)
+    except ValueError as exc:
+        msg = f"Semana ISO inválida: {raw!r} (verifique número de semana)."
+        raise ValueError(msg) from exc
+
+    return iso_year, iso_week, monday, sunday
+
+
+def _resolve_month_bounds(raw: str, today: date) -> tuple[int, int, date, date]:
+    """Parse 'actual', 'anterior', or YYYY-MM into (year, month, first_day, last_day)."""
+    cleaned = raw.strip()
+    lowered = cleaned.lower()
+    if lowered == "actual":
+        year, month = today.year, today.month
+    elif lowered == "anterior":
+        if today.month == 1:
+            year, month = today.year - 1, 12
+        else:
+            year, month = today.year, today.month - 1
+    elif (month_match := _ISO_MONTH_RE.match(cleaned)) is not None:
+        year = int(month_match.group(1))
+        month = int(month_match.group(2))
+        if month < 1 or month > 12:
+            msg = f"Mes fuera de rango (01..12): {raw!r}."
+            raise ValueError(msg)
+    else:
+        msg = f"Mes inválido: {raw!r}. Use formato YYYY-MM (ej. 2026-12), 'actual' o 'anterior'."
+        raise ValueError(msg)
+
+    _, last_day = calendar.monthrange(year, month)
+    return year, month, date(year, month, 1), date(year, month, last_day)
+
+
+def resolve_date_filter(
+    *,
+    dia: str | None = None,
+    semana: str | None = None,
+    mes: str | None = None,
+    desde: str | None = None,
+    hasta: str | None = None,
+    todo: bool = False,
+    cut_rates: Sequence[CutRateInfo] = (),
+    reference_date: date | None = None,
+) -> DateFilterSpec:
+    """Resolve mutually exclusive CLI date filters or default to active pending cut."""
+    today = reference_date if reference_date is not None else date.today()
+    has_range = desde is not None or hasta is not None
+    active_groups: list[str] = []
+    if dia is not None:
+        active_groups.append("--dia")
+    if semana is not None:
+        active_groups.append("--semana")
+    if mes is not None:
+        active_groups.append("--mes")
+    if has_range:
+        active_groups.append("--desde/--hasta")
+    if todo:
+        active_groups.append("--todo")
+
+    if len(active_groups) > 1:
+        joined = ", ".join(active_groups)
+        msg = f"Filtros mutuamente excluyentes: no combine {joined}."
+        raise ValueError(msg)
+
+    if dia is not None:
+        target = _parse_day_arg(dia, today)
+        iso_str = target.isoformat()
+        return DateFilterSpec(
+            mode=DateFilterMode.DAY,
+            label=f"Día {iso_str}",
+            slug=_sanitize_slug(f"dia_{iso_str}"),
+            start_date=target,
+            end_date=target,
+        )
+
+    if semana is not None:
+        iso_year, iso_week, monday, sunday = _resolve_week_bounds(semana, today)
+        week_code = f"{iso_year:04d}-W{iso_week:02d}"
+        return DateFilterSpec(
+            mode=DateFilterMode.WEEK,
+            label=f"Semana ISO {week_code} ({monday.isoformat()} a {sunday.isoformat()}, Lun-Dom)",
+            slug=_sanitize_slug(f"semana_{week_code}"),
+            start_date=monday,
+            end_date=sunday,
+        )
+
+    if mes is not None:
+        year, month, first_dt, last_dt = _resolve_month_bounds(mes, today)
+        month_code = f"{year:04d}-{month:02d}"
+        return DateFilterSpec(
+            mode=DateFilterMode.MONTH,
+            label=f"Mes {month_code} ({first_dt.isoformat()} a {last_dt.isoformat()})",
+            slug=_sanitize_slug(f"mes_{month_code}"),
+            start_date=first_dt,
+            end_date=last_dt,
+        )
+
+    if has_range:
+        start_dt = _parse_day_arg(desde, today) if desde is not None else None
+        end_dt = _parse_day_arg(hasta, today) if hasta is not None else None
+        if start_dt is not None and end_dt is not None and start_dt > end_dt:
+            msg = (
+                f"Rango de fechas inválido: --desde ({start_dt.isoformat()}) "
+                f"es posterior a --hasta ({end_dt.isoformat()})."
+            )
+            raise ValueError(msg)
+        if start_dt is not None and end_dt is not None:
+            label = f"Rango {start_dt.isoformat()} a {end_dt.isoformat()}"
+            raw_slug = f"rango_{start_dt.isoformat()}_a_{end_dt.isoformat()}"
+        elif start_dt is not None:
+            label = f"Desde {start_dt.isoformat()}"
+            raw_slug = f"rango_desde_{start_dt.isoformat()}"
+        else:
+            assert end_dt is not None
+            label = f"Hasta {end_dt.isoformat()}"
+            raw_slug = f"rango_hasta_{end_dt.isoformat()}"
+        return DateFilterSpec(
+            mode=DateFilterMode.RANGE,
+            label=label,
+            slug=_sanitize_slug(raw_slug),
+            start_date=start_dt,
+            end_date=end_dt,
+        )
+
+    if todo:
+        return DateFilterSpec(
+            mode=DateFilterMode.ALL,
+            label="Historial completo (todos los cortes)",
+            slug="todo_historial",
+        )
+
+    pending_cuts = [c for c in cut_rates if not c.pagado]
+    if pending_cuts:
+        active = pending_cuts[-1]
+        return DateFilterSpec(
+            mode=DateFilterMode.PENDING_CUT,
+            label=f"{active.corte} (por defecto)",
+            slug=_sanitize_slug(active.corte),
+            corte_name=active.corte,
+        )
+
+    return DateFilterSpec(
+        mode=DateFilterMode.ALL,
+        label="Historial completo (sin corte pendiente activo)",
+        slug="todo_historial",
     )
-    return surveys, disq, pct
+
+
+def _matches_filter(tx: StoredTransaction, spec: DateFilterSpec) -> bool:
+    if spec.corte_name is not None and tx.corte != spec.corte_name:
+        return False
+    if spec.start_date is not None and tx.fecha < spec.start_date:
+        return False
+    return not (spec.end_date is not None and tx.fecha > spec.end_date)
+
+
+def build_worker_daily_report(
+    transactions: Sequence[StoredTransaction],
+    filter_spec: DateFilterSpec,
+) -> WorkerDailyReport:
+    """Aggregate worker-base daily production excluding bonuses, withdrawals, and no-credit."""
+    grouped: dict[date, list[tuple[Category, WorkerImpact, int | None]]] = {}
+
+    for tx in transactions:
+        if not _matches_filter(tx, filter_spec):
+            continue
+        cat, impact = classify_transaction(tx.estado, tx.tipo)
+        # Strict worker-base filter before grouping: prevents ghost zero-point dates.
+        if impact == WorkerImpact.NO:
+            continue
+        grouped.setdefault(tx.fecha, []).append((cat, impact, tx.puntos))
+
+    rows: list[WorkerDailyRow] = []
+    tot_cant_enc = 0
+    tot_pts_enc = 0
+    tot_cant_nc = 0
+    tot_pts_nc = 0
+    tot_cant_ppq = 0
+    tot_pts_ppq = 0
+    tot_cant_rev = 0
+    tot_pts_rev = 0
+    tot_base_pts = 0
+
+    for dt in sorted(grouped):
+        cant_enc = 0
+        pts_enc = 0
+        cant_nc = 0
+        pts_nc = 0
+        cant_ppq = 0
+        pts_ppq = 0
+        cant_rev = 0
+        pts_rev = 0
+
+        for cat, impact, raw_pts in grouped[dt]:
+            pts = raw_pts or 0
+            if impact == WorkerImpact.REVERSAL:
+                cant_rev += 1
+                pts_rev += compute_worker_points(impact, raw_pts)
+            elif cat == Category.SURVEY:
+                cant_enc += 1
+                pts_enc += pts
+            elif cat == Category.DISQUALIFIED:
+                cant_nc += 1
+                pts_nc += pts
+            else:
+                # Category.PROFILE_POLL_QUICK (or approved Category.OTHER worker items)
+                cant_ppq += 1
+                pts_ppq += pts
+
+        day_base = pts_enc + pts_nc + pts_ppq + pts_rev
+        day_usd = (Decimal(day_base) / POINTS_PER_USD).quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+        day_disq_pct = _calc_disqualification_pct(cant_enc, cant_nc)
+
+        rows.append(
+            WorkerDailyRow(
+                fecha=dt,
+                cant_encuestas=cant_enc,
+                pts_encuestas=pts_enc,
+                cant_no_calif=cant_nc,
+                pts_no_calif=pts_nc,
+                cant_perfil_poll_quick=cant_ppq,
+                pts_perfil_poll_quick=pts_ppq,
+                cant_reversiones=cant_rev,
+                reversiones_pts=pts_rev,
+                total_base_pts=day_base,
+                equivalente_usd=day_usd,
+                tasa_descalificacion_pct=day_disq_pct,
+            )
+        )
+
+        tot_cant_enc += cant_enc
+        tot_pts_enc += pts_enc
+        tot_cant_nc += cant_nc
+        tot_pts_nc += pts_nc
+        tot_cant_ppq += cant_ppq
+        tot_pts_ppq += pts_ppq
+        tot_cant_rev += cant_rev
+        tot_pts_rev += pts_rev
+        tot_base_pts += day_base
+
+    tot_usd = (Decimal(tot_base_pts) / POINTS_PER_USD).quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+    tot_disq_pct = _calc_disqualification_pct(tot_cant_enc, tot_cant_nc)
+
+    return WorkerDailyReport(
+        filter_spec=filter_spec,
+        rows=tuple(rows),
+        total_cant_encuestas=tot_cant_enc,
+        total_pts_encuestas=tot_pts_enc,
+        total_cant_no_calif=tot_cant_nc,
+        total_pts_no_calif=tot_pts_nc,
+        total_cant_perfil_poll_quick=tot_cant_ppq,
+        total_pts_perfil_poll_quick=tot_pts_ppq,
+        total_cant_reversiones=tot_cant_rev,
+        total_reversiones_pts=tot_pts_rev,
+        total_base_pts=tot_base_pts,
+        total_equivalente_usd=tot_usd,
+        total_tasa_descalificacion_pct=tot_disq_pct,
+    )

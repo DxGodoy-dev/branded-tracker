@@ -83,7 +83,7 @@ def test_full_cli_lifecycle_migration_50_to_55_and_alerts(
         "Elite Survey Bonus\tGold Badge - Weekly\t700 Points\tDec 5\n",
         encoding="utf-8",
     )
-    ans_b1 = _make_prompt_feeder(["s"])
+    ans_b1 = _make_prompt_feeder(["s", ""])
     rc_b1 = main(
         ["cargar", "--file", str(batch1_file), "--config", str(cfg_path)],
         console=console,
@@ -118,6 +118,16 @@ def test_full_cli_lifecycle_migration_50_to_55_and_alerts(
     )
     assert rc_audit_post == 0
 
+    # 8. Daily operational report on active Corte 3 (Pendiente) creates clean .txt
+    rc_diario = main(["diario", "--config", str(cfg_path)], console=console)
+    assert rc_diario == 0
+    reports_files = list((tmp_path / "reports").glob("*.txt"))
+    assert len(reports_files) == 1
+    report_txt = reports_files[0].read_text(encoding="utf-8")
+    assert "\x1b" not in report_txt
+    assert "10,100" in report_txt
+    assert "Elite Survey Bonus" not in report_txt
+
 
 def test_cli_cargar_homogeneous_tail_and_assisted_rejection_hitl(
     legacy_workbook_path: Path,
@@ -132,8 +142,8 @@ def test_cli_cargar_homogeneous_tail_and_assisted_rejection_hitl(
         "Gift\tSurvey not a match\t2 Points\tDec 4\n"
         "Gift\tSurvey not a match\t2 Points\tDec 4\n"
     )
-    # "1" = include ambiguous Gift rows, "" = accept suggestion 1=Reversión, "s" = save
-    answers = _make_prompt_feeder(["1", "", "s"])
+    # "1" = include ambiguous Gift, "" = accept suggestion, "s" = save, "" = omit saldo
+    answers = _make_prompt_feeder(["1", "", "s", ""])
     rc = main(
         ["cargar", "--config", str(cfg_path)],
         console=console,
@@ -167,7 +177,7 @@ def test_cli_cargar_via_editor_env_variable(
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
 
     console = Console(record=True, width=120)
-    answers = _make_prompt_feeder(["s"])
+    answers = _make_prompt_feeder(["s", ""])
     rc = main(
         ["cargar", "--config", str(cfg_path)],
         console=console,
@@ -178,9 +188,5 @@ def test_cli_cargar_via_editor_env_variable(
 
 
 def test_cli_help_executes_cleanly() -> None:
-    parser_help_rc = 0
-    try:
-        main(["--help"])
-    except SystemExit as exc:
-        parser_help_rc = int(exc.code or 0)
-    assert parser_help_rc == 0
+    console = Console(record=True, width=120)
+    assert main(["--help"], console=console) == 0

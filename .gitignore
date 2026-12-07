@@ -15,7 +15,8 @@ dist/
 build/
 *.egg-info/
 
-# Respaldos locales, temporales atómicos y datos operativos locales
+# Respaldos locales, reportes exportados, temporales atómicos y datos operativos locales
 .backups/
+reports/
 .*.tmp
 *.tmp

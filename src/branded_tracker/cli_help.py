@@ -1,0 +1,314 @@
+"""Structured Rich help rendering for 'branded --help' and subcommands."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+
+
+@dataclass(frozen=True, slots=True)
+class _FlagHelp:
+    flag: str
+    fmt: str
+    default: str
+    description: str
+
+
+@dataclass(frozen=True, slots=True)
+class _CommandHelpSpec:
+    name: str
+    summary: str
+    usage: str
+    main_flags_summary: str
+    flags: tuple[_FlagHelp, ...]
+    examples: tuple[str, ...]
+
+
+_GLOBAL_CONFIG_FLAG = _FlagHelp(
+    flag="--config <RUTA>",
+    fmt="Ruta archivo JSON",
+    default="config.json",
+    description="Ruta alternativa al archivo de configuración config.json.",
+)
+
+_GLOBAL_HELP_FLAG = _FlagHelp(
+    flag="-h, --help",
+    fmt="Booleano",
+    default="—",
+    description="Muestra esta ayuda detallada y sale con código 0.",
+)
+
+_COMMAND_SPECS: dict[str, _CommandHelpSpec] = {
+    "estado": _CommandHelpSpec(
+        name="estado",
+        summary=(
+            "Vista rápida de solo lectura: progreso del corte pendiente hacia $100.00 USD, "
+            "comisión acumulada, saldo teórico y últimas 3 filas."
+        ),
+        usage="branded estado [--config <RUTA>] [-h]",
+        main_flags_summary="--config <RUTA>",
+        flags=(_GLOBAL_CONFIG_FLAG, _GLOBAL_HELP_FLAG),
+        examples=(
+            "uv run branded estado",
+            "uv run branded estado --config config.json",
+        ),
+    ),
+    "cargar": _CommandHelpSpec(
+        name="cargar",
+        summary=(
+            "Carga y deduplica transacciones en 2 capas desde nano/$EDITOR, archivo o stdin, "
+            "con clasificación HITL de rechazos y alertas de meta."
+        ),
+        usage="branded cargar [--file <RUTA>] [--saldo <PTS>] [--config <RUTA>] [-h]",
+        main_flags_summary="--file <RUTA>, --saldo <PTS>",
+        flags=(
+            _FlagHelp(
+                flag="--file <RUTA>",
+                fmt="Ruta archivo .txt",
+                default="Abre $EDITOR / nano",
+                description=(
+                    "Lee transacciones copiadas desde archivo en lugar de abrir el editor."
+                ),
+            ),
+            _FlagHelp(
+                flag="--saldo <PTS>",
+                fmt="Entero >= 0 (pts)",
+                default="Pregunta opcional",
+                description=(
+                    "Saldo visible en Branded Surveys para verificar cuadre exacto tras guardar."
+                ),
+            ),
+            _GLOBAL_CONFIG_FLAG,
+            _GLOBAL_HELP_FLAG,
+        ),
+        examples=(
+            "uv run branded cargar",
+            "uv run branded cargar --file lote.txt --saldo 1532",
+            "cat lote.txt | uv run branded cargar --saldo 1532",
+        ),
+    ),
+    "diario": _CommandHelpSpec(
+        name="diario",
+        summary=(
+            "Reporte operativo de producción diaria del trabajador (solo base trabajador: "
+            "excluye retiros, bonos y rechazadas sin crédito) en tabla Rich y archivo .txt."
+        ),
+        usage=(
+            "branded diario [--dia <VAL> | --semana <VAL> | --mes <VAL> | "
+            "--desde <VAL> --hasta <VAL> | --todo] [--no-guardar] [--config <RUTA>] [-h]"
+        ),
+        main_flags_summary=("--dia, --semana, --mes, --desde/--hasta, --todo, --no-guardar"),
+        flags=(
+            _FlagHelp(
+                flag="--dia <VAL>",
+                fmt="YYYY-MM-DD | hoy | ayer",
+                default="Corte pendiente activo",
+                description="Filtra exactamente una fecha calendario.",
+            ),
+            _FlagHelp(
+                flag="--semana <VAL>",
+                fmt="YYYY-Www | actual | anterior | YYYY-MM-DD",
+                default="Corte pendiente activo",
+                description=(
+                    "Filtra semana ISO-8601 completa (Lunes a Domingo). "
+                    "Si recibe fecha YYYY-MM-DD, toma su semana ISO."
+                ),
+            ),
+            _FlagHelp(
+                flag="--mes <VAL>",
+                fmt="YYYY-MM | actual | anterior",
+                default="Corte pendiente activo",
+                description="Filtra el mes calendario completo (día 01 al último día del mes).",
+            ),
+            _FlagHelp(
+                flag="--desde <VAL>",
+                fmt="YYYY-MM-DD | hoy | ayer",
+                default="Sin cota inferior",
+                description="Fecha inicial inclusiva del rango personalizado.",
+            ),
+            _FlagHelp(
+                flag="--hasta <VAL>",
+                fmt="YYYY-MM-DD | hoy | ayer",
+                default="Sin cota superior",
+                description="Fecha final inclusiva del rango personalizado.",
+            ),
+            _FlagHelp(
+                flag="--todo",
+                fmt="Booleano",
+                default="False",
+                description="Muestra todo el historial de base trabajador sin filtrar por corte.",
+            ),
+            _FlagHelp(
+                flag="--no-guardar",
+                fmt="Booleano",
+                default="False (guarda .txt)",
+                description=("Muestra el reporte únicamente en pantalla sin generar archivo .txt."),
+            ),
+            _GLOBAL_CONFIG_FLAG,
+            _GLOBAL_HELP_FLAG,
+        ),
+        examples=(
+            "uv run branded diario",
+            "uv run branded diario --dia ayer",
+            "uv run branded diario --semana 2026-W49",
+            "uv run branded diario --mes actual --no-guardar",
+            "uv run branded diario --desde 2026-11-26 --hasta 2026-12-04",
+        ),
+    ),
+    "corte": _CommandHelpSpec(
+        name="corte",
+        summary=(
+            "Muestra el desglose del corte pendiente activo, registra el pago real en USD, "
+            "cierra como (Pagado) y habilita el siguiente corte (Pendiente)."
+        ),
+        usage="branded corte [--config <RUTA>] [-h]",
+        main_flags_summary="--config <RUTA>",
+        flags=(_GLOBAL_CONFIG_FLAG, _GLOBAL_HELP_FLAG),
+        examples=(
+            "uv run branded corte",
+            "uv run branded corte --config config.json",
+        ),
+    ),
+    "auditar": _CommandHelpSpec(
+        name="auditar",
+        summary=(
+            "Auditoría de solo lectura: valida esquema, fórmulas sin referencias circulares, "
+            "filas sin clasificar, tasa de descalificación y cuadre con saldo en plataforma."
+        ),
+        usage="branded auditar [--saldo-actual <PTS>] [--config <RUTA>] [-h]",
+        main_flags_summary="--saldo-actual <PTS>",
+        flags=(
+            _FlagHelp(
+                flag="--saldo-actual <PTS>",
+                fmt="Entero >= 0 (pts)",
+                default="Omitido (no cuadra)",
+                description=(
+                    "Saldo visible en Branded Surveys para auditar diferencia exacta vs teórico."
+                ),
+            ),
+            _GLOBAL_CONFIG_FLAG,
+            _GLOBAL_HELP_FLAG,
+        ),
+        examples=(
+            "uv run branded auditar",
+            "uv run branded auditar --saldo-actual 1532",
+        ),
+    ),
+}
+
+_COMMAND_ORDER: tuple[str, ...] = ("estado", "cargar", "diario", "corte", "auditar")
+
+
+def render_main_help(console: Console) -> None:
+    """Render structured Rich global help for 'branded --help'."""
+    header_body = (
+        "[bold cyan]branded-tracker[/bold cyan] — CLI contable local para "
+        "[bold]Branded Surveys[/bold]\n\n"
+        "• Libro [bold].xlsx[/bold] 100% compatible con Google Sheets (sin APIs externas).\n"
+        "• Deduplicación determinística en 2 capas, protección de tasas (50% / 55%) "
+        "y precisión exacta en [bold]Decimal[/bold].\n\n"
+        "[bold]Uso:[/bold] [cyan]branded <subcomando> \\[opciones][/cyan]"
+    )
+    console.print(
+        Panel(
+            header_body,
+            title="Ayuda General — branded-tracker",
+            border_style="cyan",
+        )
+    )
+
+    cmd_table = Table(
+        title="Subcomandos Disponibles",
+        border_style="blue",
+        show_lines=True,
+    )
+    cmd_table.add_column("Subcomando", style="bold cyan", no_wrap=True)
+    cmd_table.add_column("Propósito Operativo")
+    cmd_table.add_column("Opciones Principales", style="green")
+
+    for cmd_name in _COMMAND_ORDER:
+        spec = _COMMAND_SPECS[cmd_name]
+        cmd_table.add_row(spec.name, spec.summary, spec.main_flags_summary)
+    console.print(cmd_table)
+
+    console.print(
+        Panel(
+            "• [bold]--config <RUTA>[/bold]  Ruta alternativa a config.json "
+            "(disponible en todos los subcomandos).\n"
+            "• [bold]-h, --help[/bold]      Muestra ayuda general o detallada de un "
+            "subcomando ([cyan]branded <cmd> --help[/cyan]).",
+            title="Opciones Globales",
+            border_style="magenta",
+        )
+    )
+
+    examples_lines = [
+        "uv run branded estado",
+        "uv run branded cargar --file lote.txt --saldo 1532",
+        "uv run branded diario --semana actual",
+        "uv run branded diario --mes 2026-12 --no-guardar",
+        "uv run branded corte",
+        "uv run branded auditar --saldo-actual 1532",
+    ]
+    console.print(
+        Panel(
+            "\n".join(f"  [cyan]{ex}[/cyan]" for ex in examples_lines),
+            title="Ejemplos Prácticos Listos para Ejecutar",
+            border_style="green",
+        )
+    )
+
+
+def render_subcommand_help(console: Console, command: str) -> None:
+    """Render detailed Rich help for a specific subcommand."""
+    spec = _COMMAND_SPECS.get(command)
+    if spec is None:
+        render_main_help(console)
+        return
+
+    console.print(
+        Panel(
+            f"[bold]Uso:[/bold] [cyan]{spec.usage}[/cyan]\n\n{spec.summary}",
+            title=f"Ayuda del Subcomando: branded {spec.name}",
+            border_style="cyan",
+        )
+    )
+
+    flags_table = Table(
+        title=f"Opciones y Flags — branded {spec.name}",
+        border_style="blue",
+        show_lines=True,
+    )
+    flags_table.add_column("Flag", style="bold cyan", no_wrap=True)
+    flags_table.add_column("Formato / Valores", style="yellow")
+    flags_table.add_column("Por defecto", style="magenta")
+    flags_table.add_column("Descripción")
+
+    for flag in spec.flags:
+        flags_table.add_row(flag.flag, flag.fmt, flag.default, flag.description)
+    console.print(flags_table)
+
+    if spec.name == "diario":
+        console.print(
+            Panel(
+                "• Los filtros [bold]--dia[/bold], [bold]--semana[/bold], [bold]--mes[/bold], "
+                "[bold]--desde/--hasta[/bold] y [bold]--todo[/bold] son mutuamente excluyentes.\n"
+                "• Sin filtros, se muestra el [bold]corte (Pendiente) activo[/bold] "
+                "(o todo el historial si todos están pagados).\n"
+                "• Por defecto exporta automáticamente un [bold].txt[/bold] sin secuencias ANSI "
+                "en [bold]reports_dir[/bold] (salvo [bold]--no-guardar[/bold] o 0 registros).",
+                title="Reglas de Filtrado y Exportación",
+                border_style="yellow",
+            )
+        )
+
+    console.print(
+        Panel(
+            "\n".join(f"  [cyan]{ex}[/cyan]" for ex in spec.examples),
+            title=f"Ejemplos — branded {spec.name}",
+            border_style="green",
+        )
+    )

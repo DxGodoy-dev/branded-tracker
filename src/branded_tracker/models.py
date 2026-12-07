@@ -20,6 +20,7 @@ DEFAULT_ALERT_THRESHOLD_USD = Decimal("100.00")
 DEFAULT_EDITOR = "nano"
 DEFAULT_EXCEL_FILENAME = "Control_Ganancias_Branded_Surveys.xlsx"
 DEFAULT_BACKUP_DIRNAME = ".backups"
+DEFAULT_REPORTS_DIRNAME = "reports"
 
 
 class TransactionStatus(StrEnum):
@@ -114,6 +115,7 @@ class AppConfig:
     default_commission_rate: Decimal = DEFAULT_NEW_CUT_RATE
     alert_threshold_usd: Decimal = DEFAULT_ALERT_THRESHOLD_USD
     default_editor: str = DEFAULT_EDITOR
+    reports_dir: Path = Path(DEFAULT_REPORTS_DIRNAME)
 
 
 def load_app_config(config_path: Path | None = None) -> AppConfig:
@@ -127,6 +129,7 @@ def load_app_config(config_path: Path | None = None) -> AppConfig:
         return AppConfig(
             excel_path=base_dir / DEFAULT_EXCEL_FILENAME,
             backup_dir=base_dir / DEFAULT_BACKUP_DIRNAME,
+            reports_dir=base_dir / DEFAULT_REPORTS_DIRNAME,
         )
 
     base_dir = effective_path.resolve().parent
@@ -138,12 +141,19 @@ def load_app_config(config_path: Path | None = None) -> AppConfig:
 
     raw_excel = str(loaded.get("excel_path", DEFAULT_EXCEL_FILENAME))
     raw_backup = str(loaded.get("backup_dir", DEFAULT_BACKUP_DIRNAME))
+    raw_reports_val = loaded.get("reports_dir", DEFAULT_REPORTS_DIRNAME)
+    raw_reports = (
+        str(raw_reports_val).strip() if raw_reports_val is not None else ""
+    ) or DEFAULT_REPORTS_DIRNAME
     excel_p = Path(raw_excel)
     backup_p = Path(raw_backup)
+    reports_p = Path(raw_reports)
     if not excel_p.is_absolute():
         excel_p = base_dir / excel_p
     if not backup_p.is_absolute():
         backup_p = base_dir / backup_p
+    if not reports_p.is_absolute():
+        reports_p = base_dir / reports_p
 
     raw_rate = loaded.get("default_commission_rate", DEFAULT_NEW_CUT_RATE)
     if not isinstance(raw_rate, (str, int, Decimal)) or isinstance(raw_rate, bool):
@@ -171,6 +181,7 @@ def load_app_config(config_path: Path | None = None) -> AppConfig:
         default_commission_rate=rate,
         alert_threshold_usd=threshold,
         default_editor=raw_editor,
+        reports_dir=reports_p,
     )
 
 
@@ -348,3 +359,63 @@ class AuditReport:
     theoretical_balance_pts: int
     platform_balance_pts: int | None
     balance_diff_pts: int | None
+
+
+class DateFilterMode(StrEnum):
+    """Supported date-filtering modes for the operational daily worker report."""
+
+    PENDING_CUT = "pending_cut"
+    ALL = "all"
+    DAY = "day"
+    WEEK = "week"
+    MONTH = "month"
+    RANGE = "range"
+
+
+@dataclass(frozen=True, slots=True)
+class DateFilterSpec:
+    """Resolved date/cut filter specification for 'branded diario'."""
+
+    mode: DateFilterMode
+    label: str
+    slug: str
+    start_date: date | None = None
+    end_date: date | None = None
+    corte_name: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerDailyRow:
+    """Single calendar-day row of worker-base production (excludes bonuses/withdrawals)."""
+
+    fecha: date
+    cant_encuestas: int
+    pts_encuestas: int
+    cant_no_calif: int
+    pts_no_calif: int
+    cant_perfil_poll_quick: int
+    pts_perfil_poll_quick: int
+    cant_reversiones: int
+    reversiones_pts: int
+    total_base_pts: int
+    equivalente_usd: Decimal
+    tasa_descalificacion_pct: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerDailyReport:
+    """Aggregated operational daily report for the worker over a resolved filter."""
+
+    filter_spec: DateFilterSpec
+    rows: tuple[WorkerDailyRow, ...]
+    total_cant_encuestas: int
+    total_pts_encuestas: int
+    total_cant_no_calif: int
+    total_pts_no_calif: int
+    total_cant_perfil_poll_quick: int
+    total_pts_perfil_poll_quick: int
+    total_cant_reversiones: int
+    total_reversiones_pts: int
+    total_base_pts: int
+    total_equivalente_usd: Decimal
+    total_tasa_descalificacion_pct: Decimal

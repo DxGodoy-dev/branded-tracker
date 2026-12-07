@@ -1,4 +1,4 @@
-"""Interactive Rich CLI for branded-tracker (cargar, corte, estado, auditar)."""
+"""Interactive Rich CLI for branded-tracker (estado, cargar, diario, corte, auditar)."""
 
 from __future__ import annotations
 
@@ -9,16 +9,18 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
-from typing import TextIO
+from typing import NoReturn, TextIO
 
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
+from branded_tracker.cli_help import render_main_help, render_subcommand_help
 from branded_tracker.deduplicator import deduplicate_batch
 from branded_tracker.excel_repo import (
     append_transactions,
@@ -42,13 +44,16 @@ from branded_tracker.models import (
     parse_decimal_strict,
 )
 from branded_tracker.parser import ParseError, parse_raw_transactions
+from branded_tracker.reports import render_daily_report, save_daily_report_txt
 from branded_tracker.rules import (
     build_daily_breakdowns,
+    build_worker_daily_report,
     classify_transaction,
     compute_conciliation,
     evaluate_threshold_alert,
     format_cut_label,
     resolve_cut_rate,
+    resolve_date_filter,
     suggest_rejection_status,
     summarize_cuts,
 )
@@ -103,6 +108,115 @@ class _InteractivePrompter:
         if not line:
             raise EOFError("No hay canal interactivo disponible para confirmación HITL.")
         return line.rstrip("\r\n")
+
+    def ask_confirm(self, question: str, *, default: bool = False) -> bool:
+        """Prompt for a yes/no confirmation, displaying options and looping on invalid input."""
+        raw_suffix = "[S/n, Enter=Sí]" if default else "[s/N, Enter=No]"
+        suffix = escape(raw_suffix)
+        default_word = "Sí" if default else "No"
+        prompt_label = f"{question} {suffix}: "
+
+        while True:
+            raw = self.ask(prompt_label).strip()
+            lowered = raw.lower()
+            if not lowered:
+                return default
+            if lowered in ("s", "si", "sí", "y", "yes"):
+                return True
+            if lowered in ("n", "no"):
+                return False
+            self._console.print(
+                f"[red]Entrada no válida ({raw!r}). Responda 's' (sí), 'n' (no) "
+                f"o presione Enter para {default_word}.[/red]"
+            )
+
+    def ask_choice(
+        self,
+        question: str,
+        valid_choices: Mapping[str, str],
+        *,
+        default: str,
+    ) -> str:
+        """Prompt for one of valid_choices, displaying options and default on Enter."""
+        normalized = {k.lower(): v for k, v in valid_choices.items()}
+        default_key = default.lower()
+        keys_joined = "/".join(valid_choices.keys())
+        opts_list = ", ".join(valid_choices.keys())
+        default_desc = normalized.get(default_key, default_key)
+        hint = escape(f"[{keys_joined}, Enter={default_key} ({default_desc})]")
+        prompt_label = f"{question} {hint}: "
+
+        while True:
+            raw = self.ask(prompt_label).strip()
+            lowered = raw.lower()
+            if not lowered:
+                return default_key
+            if lowered in normalized:
+                return lowered
+            self._console.print(
+                f"[red]Opción no válida ({raw!r}). Ingrese una opción válida ({opts_list}) "
+                f"o presione Enter para {default_key}.[/red]"
+            )
+
+    def ask_optional_decimal(
+        self,
+        question: str,
+        *,
+        default: Decimal,
+        min_exclusive: Decimal = Decimal("0"),
+    ) -> Decimal:
+        """Prompt for a positive Decimal amount, or return default on empty Enter."""
+        default_fmt = _format_usd(default)
+        hint = escape(f"[monto > {min_exclusive:.2f}, ej. 25.00 | Enter={default_fmt} exacto]")
+        prompt_label = f"{question} {hint}: "
+
+        while True:
+            raw = self.ask(prompt_label).strip()
+            if not raw:
+                return default
+            try:
+                parsed = parse_decimal_strict(raw).quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+            except ValueError:
+                self._console.print(
+                    f"[red]Monto no válido ({raw!r}). Ingrese un importe positivo en USD "
+                    f"(ej. 25.00) o presione Enter para usar {default_fmt}.[/red]"
+                )
+                continue
+
+            if parsed <= min_exclusive:
+                self._console.print(
+                    f"[red]El monto debe ser mayor que {_format_usd(min_exclusive)} USD "
+                    f"(ej. 25.00), o presione Enter para usar {default_fmt}.[/red]"
+                )
+                continue
+            return parsed
+
+    def ask_optional_int(self, question: str, *, min_value: int = 0) -> int | None:
+        """Prompt for an optional integer >= min_value, returning None on empty Enter."""
+        hint = escape(f"[entero >= {min_value}, ej. 1532 | Enter=omitir]")
+        prompt_label = f"{question} {hint}: "
+
+        while True:
+            raw = self.ask(prompt_label).strip()
+            if not raw:
+                return None
+            cleaned = raw.replace(",", "").strip()
+            try:
+                value = int(cleaned)
+            except ValueError:
+                self._console.print(
+                    f"[red]Valor no válido ({raw!r}). Ingrese puntos enteros >= {min_value} "
+                    "(ej. 1532) o presione Enter para omitir.[/red]"
+                )
+                continue
+
+            if value < min_value:
+                self._console.print(
+                    f"[red]El valor debe ser >= {min_value} (ej. 1532), "
+                    "o presione Enter para omitir.[/red]"
+                )
+                continue
+            return value
 
     def close(self) -> None:
         if self._tty_stream is not None:
@@ -304,36 +418,36 @@ def _resolve_ambiguous_records(
         )
     console.print(amb_table)
 
-    while True:
-        choice = (
-            prompter.ask(
-                "[bold yellow]¿Cómo procesar los casos ambiguos?[/bold yellow] "
-                "[1=Incluir todos / 2=Omitir todos / 3=Revisar uno por uno / c=Cancelar]: "
-            )
-            .strip()
-            .lower()
-        )
-        if choice == "1":
-            return list(dedup.ambiguous_records)
-        if choice == "2":
-            return []
-        if choice == "c":
-            return None
-        if choice == "3":
-            accepted: list[ParsedRecord] = []
-            for idx, rec in enumerate(dedup.ambiguous_records, start=1):
-                ans = (
-                    prompter.ask(
-                        f"  ¿Incluir #{idx} ({rec.fecha.isoformat()} | {rec.tipo} | "
-                        f"{rec.puntos or 0} pts)? [s/N]: "
-                    )
-                    .strip()
-                    .lower()
-                )
-                if ans in ("s", "si", "sí", "y", "yes"):
-                    accepted.append(rec)
-            return accepted
-        console.print("[red]Opción no válida. Ingrese 1, 2, 3 o c.[/red]")
+    console.print(
+        "  [bold]Opciones:[/bold] "
+        + escape("[1] Incluir todos  |  [2] Omitir todos  |  ")
+        + escape("[3] Revisar uno por uno  |  [c] Cancelar carga")
+    )
+    choice = prompter.ask_choice(
+        "[bold yellow]¿Cómo procesar los casos ambiguos?[/bold yellow]",
+        {
+            "1": "Incluir todos",
+            "2": "Omitir todos",
+            "3": "Revisar uno por uno",
+            "c": "Cancelar carga",
+        },
+        default="3",
+    )
+    if choice == "1":
+        return list(dedup.ambiguous_records)
+    if choice == "2":
+        return []
+    if choice == "c":
+        return None
+
+    accepted: list[ParsedRecord] = []
+    for idx, rec in enumerate(dedup.ambiguous_records, start=1):
+        if prompter.ask_confirm(
+            f"  ¿Incluir #{idx} ({rec.fecha.isoformat()} | {rec.tipo} | {rec.puntos or 0} pts)?",
+            default=False,
+        ):
+            accepted.append(rec)
+    return accepted
 
 
 def _resolve_rejected_records(
@@ -376,16 +490,18 @@ def _resolve_rejected_records(
             )
         )
 
-        while True:
-            raw_ans = prompter.ask(f"Seleccione clasificación [1/2, Enter={default_opt}]: ").strip()
-            selected = raw_ans or default_opt
-            if selected == "1":
-                resolved.append(rec.with_status(TransactionStatus.REJECTED_REVERSAL))
-                break
-            if selected == "2":
-                resolved.append(rec.with_status(TransactionStatus.REJECTED_NO_CREDIT))
-                break
-            console.print("[red]Ingrese 1 o 2 (o presione Enter para aceptar sugerencia).[/red]")
+        selected = prompter.ask_choice(
+            "Seleccione clasificación",
+            {
+                "1": "Rejected (Reversión)",
+                "2": "Rejected (Sin crédito)",
+            },
+            default=default_opt,
+        )
+        if selected == "1":
+            resolved.append(rec.with_status(TransactionStatus.REJECTED_REVERSAL))
+        else:
+            resolved.append(rec.with_status(TransactionStatus.REJECTED_NO_CREDIT))
 
     return resolved
 
@@ -574,15 +690,12 @@ def cmd_cargar(
         )
     console.print(preview_table)
 
-    confirm = (
-        prompter.ask(
-            f"[bold green]¿Confirmar escritura de {len(resolved_new)} filas en "
-            f"{config.excel_path.name}?[/bold green] [s/N]: "
-        )
-        .strip()
-        .lower()
+    confirmed = prompter.ask_confirm(
+        f"[bold green]¿Confirmar escritura de {len(resolved_new)} filas en "
+        f"{config.excel_path.name}?[/bold green]",
+        default=False,
     )
-    if confirm not in ("s", "si", "sí", "y", "yes"):
+    if not confirmed:
         console.print("[yellow]Escritura cancelada; el archivo Excel permanece intacto.[/yellow]")
         return 0
 
@@ -622,6 +735,15 @@ def cmd_cargar(
 
     if args.saldo is not None:
         _render_balance_check(console, conciliation.saldo_teorico_pts, int(args.saldo))
+    else:
+        try:
+            entered_saldo = prompter.ask_optional_int(
+                "¿Verificar cuadre con saldo actual en Branded Surveys (pts)?"
+            )
+        except EOFError:
+            entered_saldo = None
+        if entered_saldo is not None:
+            _render_balance_check(console, conciliation.saldo_teorico_pts, entered_saldo)
 
     pending_summary = next(
         (s for s in summaries if s.corte == pending_cut.corte),
@@ -793,26 +915,10 @@ def cmd_corte(
     exact_rounded = pending_summary.comision_calculada_usd.quantize(
         TWO_PLACES, rounding=ROUND_HALF_UP
     )
-    while True:
-        raw_amount = prompter.ask(
-            f"Ingrese monto real pagado en USD [Enter para exacto {_format_usd(exact_rounded)}]: "
-        ).strip()
-        if not raw_amount:
-            pago_real_usd = exact_rounded
-            break
-        try:
-            parsed_amt = parse_decimal_strict(raw_amount).quantize(
-                TWO_PLACES, rounding=ROUND_HALF_UP
-            )
-        except ValueError as exc:
-            console.print(f"[red]{exc}[/red]")
-            continue
-
-        if parsed_amt <= Decimal("0"):
-            console.print("[red]El monto pagado debe ser mayor que $0.00 USD.[/red]")
-            continue
-        pago_real_usd = parsed_amt
-        break
+    pago_real_usd = prompter.ask_optional_decimal(
+        "Ingrese monto real pagado en USD",
+        default=exact_rounded,
+    )
 
     bono_extra = pago_real_usd - pending_summary.comision_calculada_usd
     closed_label = format_cut_label(active_cut.numero, True)
@@ -831,8 +937,7 @@ def cmd_corte(
         )
     )
 
-    confirm = prompter.ask("¿Confirmar cierre y liquidación del corte? [s/N]: ").strip().lower()
-    if confirm not in ("s", "si", "sí", "y", "yes"):
+    if not prompter.ask_confirm("¿Confirmar cierre y liquidación del corte?", default=False):
         console.print("[yellow]Liquidación cancelada; el libro permanece sin cambios.[/yellow]")
         return 0
 
@@ -1001,9 +1106,115 @@ def cmd_auditar(args: argparse.Namespace, config: AppConfig, console: Console) -
     return 0
 
 
-def build_arg_parser() -> argparse.ArgumentParser:
-    """Build CLI argument parser with cargar, corte, estado, and auditar subcommands."""
-    common = argparse.ArgumentParser(add_help=False)
+def cmd_diario(args: argparse.Namespace, config: AppConfig, console: Console) -> int:
+    """Execute read-only 'branded diario' operational daily worker report."""
+    if not config.excel_path.exists():
+        console.print(
+            Panel(
+                f"Aún no existe el archivo {config.excel_path.name}. "
+                "Ejecute [cyan]branded cargar[/cyan] para inicializarlo.",
+                title="Resumen Diario Operativo",
+                border_style="yellow",
+            )
+        )
+        return 1
+
+    transactions, cut_rates = load_workbook_state(config.excel_path, config.default_commission_rate)
+    try:
+        filter_spec = resolve_date_filter(
+            dia=args.dia,
+            semana=args.semana,
+            mes=args.mes,
+            desde=args.desde,
+            hasta=args.hasta,
+            todo=bool(args.todo),
+            cut_rates=cut_rates,
+        )
+    except ValueError as exc:
+        console.print(f"[bold red]Filtro inválido:[/bold red] {exc}")
+        console.print(
+            "[dim]Consulte [cyan]branded diario --help[/cyan] para ver formatos válidos.[/dim]"
+        )
+        return 2
+
+    report = build_worker_daily_report(transactions, filter_spec)
+    render_daily_report(console, report)
+
+    if report.rows:
+        if args.no_guardar:
+            console.print(
+                "[dim]Vista solo en pantalla (--no-guardar); no se generó archivo .txt.[/dim]"
+            )
+        else:
+            saved_path = save_daily_report_txt(
+                report,
+                config.reports_dir,
+                excel_name=config.excel_path.name,
+            )
+            console.print(f"[green]Reporte guardado en:[/green] [bold]{saved_path}[/bold]")
+    else:
+        console.print("[dim]No se generó archivo .txt (0 registros en el periodo).[/dim]")
+
+    return 0
+
+
+class _RichHelpAction(argparse.Action):
+    """Argparse action that delegates -h/--help rendering to Rich and exits 0."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> None:
+        parser.print_help()
+        parser.exit(0)
+
+
+class _RichArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser subclass rendering Rich help and formatted errors."""
+
+    rich_console: Console | None = None
+    rich_command: str | None = None
+
+    def print_help(self, file: object = None) -> None:
+        active_console = self.rich_console if self.rich_console is not None else Console()
+        if self.rich_command is not None:
+            render_subcommand_help(active_console, self.rich_command)
+        else:
+            render_main_help(active_console)
+
+    def error(self, message: str) -> NoReturn:
+        active_console = self.rich_console if self.rich_console is not None else Console()
+        active_console.print(f"[bold red]Error de argumentos:[/bold red] {message}")
+        hint_cmd = f"branded {self.rich_command} --help" if self.rich_command else "branded --help"
+        active_console.print(
+            f"[dim]Ejecute [cyan]{hint_cmd}[/cyan] para ver opciones y ejemplos.[/dim]"
+        )
+        self.exit(2)
+
+
+def _configure_rich_parser(
+    parser: argparse.ArgumentParser,
+    console: Console | None,
+    command: str | None,
+) -> None:
+    if isinstance(parser, _RichArgumentParser):
+        parser.rich_console = console
+        parser.rich_command = command
+    parser.add_argument(
+        "-h",
+        "--help",
+        action=_RichHelpAction,
+        nargs=0,
+        help="Muestra esta ayuda detallada y sale.",
+    )
+
+
+def build_arg_parser(console: Console | None = None) -> _RichArgumentParser:
+    """Build CLI argument parser with estado, cargar, diario, corte, and auditar."""
+    common = _RichArgumentParser(add_help=False)
     common.add_argument(
         "--config",
         type=str,
@@ -1011,21 +1222,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Ruta opcional al archivo config.json.",
     )
 
-    parser = argparse.ArgumentParser(
+    parser = _RichArgumentParser(
         prog="branded",
-        description=(
-            "CLI contable local para Branded Surveys: carga con deduplicación en 2 capas, "
-            "liquidación de cortes (50% / 55%) y libro .xlsx compatible con Google Sheets."
-        ),
+        add_help=False,
         parents=[common],
     )
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    _configure_rich_parser(parser, console, None)
+    subparsers = parser.add_subparsers(
+        dest="command",
+        required=False,
+        parser_class=_RichArgumentParser,
+    )
+
+    p_estado = subparsers.add_parser(
+        "estado",
+        parents=[common],
+        add_help=False,
+        help="Vista rápida de solo lectura (progreso hacia $100, saldo teórico y últimas 3 filas).",
+    )
+    _configure_rich_parser(p_estado, console, "estado")
 
     p_cargar = subparsers.add_parser(
         "cargar",
         parents=[common],
+        add_help=False,
         help="Carga y deduplica transacciones desde nano/$EDITOR, archivo o stdin.",
     )
+    _configure_rich_parser(p_cargar, console, "cargar")
     p_cargar.add_argument(
         "--file",
         type=str,
@@ -1039,23 +1262,69 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Saldo visible actual en puntos en Branded Surveys para verificar cuadre.",
     )
 
-    subparsers.add_parser(
-        "corte",
+    p_diario = subparsers.add_parser(
+        "diario",
         parents=[common],
-        help="Liquida el corte pendiente, registra el pago real y habilita el siguiente corte.",
+        add_help=False,
+        help="Reporte diario operativo (solo base trabajador) en terminal Rich y .txt.",
+    )
+    _configure_rich_parser(p_diario, console, "diario")
+    p_diario.add_argument(
+        "--dia",
+        type=str,
+        default=None,
+        help="Fecha específica: YYYY-MM-DD, 'hoy' o 'ayer'.",
+    )
+    p_diario.add_argument(
+        "--semana",
+        type=str,
+        default=None,
+        help="Semana ISO (Lun-Dom): YYYY-Www, 'actual', 'anterior' o fecha YYYY-MM-DD.",
+    )
+    p_diario.add_argument(
+        "--mes",
+        type=str,
+        default=None,
+        help="Mes calendario: YYYY-MM, 'actual' o 'anterior'.",
+    )
+    p_diario.add_argument(
+        "--desde",
+        type=str,
+        default=None,
+        help="Fecha inicial inclusiva (YYYY-MM-DD, 'hoy' o 'ayer').",
+    )
+    p_diario.add_argument(
+        "--hasta",
+        type=str,
+        default=None,
+        help="Fecha final inclusiva (YYYY-MM-DD, 'hoy' o 'ayer').",
+    )
+    p_diario.add_argument(
+        "--todo",
+        action="store_true",
+        help="Incluir todo el historial de base trabajador sin filtrar por corte.",
+    )
+    p_diario.add_argument(
+        "--no-guardar",
+        action="store_true",
+        help="Mostrar reporte solo en pantalla sin generar archivo .txt.",
     )
 
-    subparsers.add_parser(
-        "estado",
+    p_corte = subparsers.add_parser(
+        "corte",
         parents=[common],
-        help="Vista rápida de solo lectura (progreso hacia $100, saldo teórico y últimas 3 filas).",
+        add_help=False,
+        help="Liquida el corte pendiente, registra el pago real y habilita el siguiente corte.",
     )
+    _configure_rich_parser(p_corte, console, "corte")
 
     p_auditar = subparsers.add_parser(
         "auditar",
         parents=[common],
+        add_help=False,
         help="Valida integridad de fórmulas, categorías, tasa de descalificación y saldo.",
     )
+    _configure_rich_parser(p_auditar, console, "auditar")
     p_auditar.add_argument(
         "--saldo-actual",
         type=int,
@@ -1075,8 +1344,17 @@ def main(
 ) -> int:
     """CLI entry point returning POSIX exit code."""
     active_console = console if console is not None else Console()
-    parser = build_arg_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    parser = build_arg_parser(active_console)
+    try:
+        args = parser.parse_args(list(argv) if argv is not None else None)
+    except SystemExit as exc:
+        if isinstance(exc.code, int):
+            return exc.code
+        return 0 if exc.code is None else 1
+
+    if args.command is None:
+        parser.print_help()
+        return 0
 
     cfg_arg: str | None = getattr(args, "config", None)
     cfg_path = Path(cfg_arg) if cfg_arg is not None else None
@@ -1090,6 +1368,8 @@ def main(
     try:
         if args.command == "cargar":
             return cmd_cargar(args, config, active_console, prompter, stdin_text=stdin_text)
+        if args.command == "diario":
+            return cmd_diario(args, config, active_console)
         if args.command == "corte":
             return cmd_corte(config, active_console, prompter)
         if args.command == "estado":
@@ -1097,7 +1377,7 @@ def main(
         if args.command == "auditar":
             return cmd_auditar(args, config, active_console)
         parser.print_help()
-        return 1
+        return 0
     except KeyboardInterrupt:
         active_console.print("\n[yellow]Operación interrumpida por el usuario.[/yellow]")
         return 130
