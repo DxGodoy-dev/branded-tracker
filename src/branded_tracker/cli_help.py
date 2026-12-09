@@ -46,7 +46,7 @@ _COMMAND_SPECS: dict[str, _CommandHelpSpec] = {
         name="estado",
         summary=(
             "Vista rápida de solo lectura: progreso del corte pendiente hacia $100.00 USD, "
-            "comisión acumulada, saldo teórico y últimas 3 filas."
+            "fecha de inicio/cierre (días transcurridos), saldo teórico y últimas 3 filas."
         ),
         usage="branded estado [--config <RUTA>] [-h]",
         main_flags_summary="--config <RUTA>",
@@ -94,14 +94,17 @@ _COMMAND_SPECS: dict[str, _CommandHelpSpec] = {
     "diario": _CommandHelpSpec(
         name="diario",
         summary=(
-            "Reporte operativo de producción diaria del trabajador (solo base trabajador: "
-            "excluye retiros, bonos y rechazadas sin crédito) en tabla Rich y archivo .txt."
+            "Reporte operativo de producción diaria del trabajador (línea de tiempo continua en "
+            "el corte pendiente; excluye retiros, bonos y rechazadas sin crédito) en Rich y .txt."
         ),
         usage=(
             "branded diario [--dia <VAL> | --semana <VAL> | --mes <VAL> | "
-            "--desde <VAL> --hasta <VAL> | --todo] [--no-guardar] [--config <RUTA>] [-h]"
+            "--desde <VAL> --hasta <VAL> | --todo] [--incluir-vacios] [--no-guardar] "
+            "[--config <RUTA>] [-h]"
         ),
-        main_flags_summary=("--dia, --semana, --mes, --desde/--hasta, --todo, --no-guardar"),
+        main_flags_summary=(
+            "--dia, --semana, --mes, --desde/--hasta, --todo, --incluir-vacios, --no-guardar"
+        ),
         flags=(
             _FlagHelp(
                 flag="--dia <VAL>",
@@ -143,6 +146,15 @@ _COMMAND_SPECS: dict[str, _CommandHelpSpec] = {
                 description="Muestra todo el historial de base trabajador sin filtrar por corte.",
             ),
             _FlagHelp(
+                flag="--incluir-vacios",
+                fmt="Booleano",
+                default="False",
+                description=(
+                    "Incluye días calendario sin actividad (0 pts) al usar filtros explícitos "
+                    "(--dia, --semana, --mes, --desde/--hasta, --todo)."
+                ),
+            ),
+            _FlagHelp(
                 flag="--no-guardar",
                 fmt="Booleano",
                 default="False (guarda .txt)",
@@ -154,7 +166,7 @@ _COMMAND_SPECS: dict[str, _CommandHelpSpec] = {
         examples=(
             "uv run branded diario",
             "uv run branded diario --dia ayer",
-            "uv run branded diario --semana 2026-W49",
+            "uv run branded diario --semana 2026-W49 --incluir-vacios",
             "uv run branded diario --mes actual --no-guardar",
             "uv run branded diario --desde 2026-11-26 --hasta 2026-12-04",
         ),
@@ -162,14 +174,27 @@ _COMMAND_SPECS: dict[str, _CommandHelpSpec] = {
     "corte": _CommandHelpSpec(
         name="corte",
         summary=(
-            "Muestra el desglose del corte pendiente activo, registra el pago real en USD, "
-            "cierra como (Pagado) y habilita el siguiente corte (Pendiente)."
+            "Muestra el desglose y periodo (Inicio / Cierre proyectado) del corte pendiente, "
+            "registra el pago real en USD, cierra como (Pagado) y abre el siguiente corte."
         ),
-        usage="branded corte [--config <RUTA>] [-h]",
-        main_flags_summary="--config <RUTA>",
-        flags=(_GLOBAL_CONFIG_FLAG, _GLOBAL_HELP_FLAG),
+        usage="branded corte [--fecha-cierre <YYYY-MM-DD>] [--config <RUTA>] [-h]",
+        main_flags_summary="--fecha-cierre <YYYY-MM-DD>, --config <RUTA>",
+        flags=(
+            _FlagHelp(
+                flag="--fecha-cierre <FECHA>",
+                fmt="YYYY-MM-DD",
+                default="Última tx del corte",
+                description=(
+                    "Anula manualmente la fecha de cierre proyectada "
+                    "(debe ser >= inicio y >= última transacción del corte)."
+                ),
+            ),
+            _GLOBAL_CONFIG_FLAG,
+            _GLOBAL_HELP_FLAG,
+        ),
         examples=(
             "uv run branded corte",
+            "uv run branded corte --fecha-cierre 2026-12-05",
             "uv run branded corte --config config.json",
         ),
     ),
@@ -314,10 +339,13 @@ def render_subcommand_help(console: Console, command: str) -> None:
             Panel(
                 "• Los filtros [bold]--dia[/bold], [bold]--semana[/bold], [bold]--mes[/bold], "
                 "[bold]--desde/--hasta[/bold] y [bold]--todo[/bold] son mutuamente excluyentes.\n"
-                "• Sin filtros, se muestra el [bold]corte (Pendiente) activo[/bold] "
-                "(o todo el historial si todos están pagados).\n"
+                "• Sin filtros, muestra una línea de tiempo [bold]continua día a día[/bold] desde "
+                "la Fecha Inicio del [bold]corte (Pendiente) activo[/bold] hasta hoy "
+                "(marcando con [bold](-)[/bold] los días sin actividad base trabajador).\n"
+                "• Con filtros explícitos, muestra solo días con actividad salvo que se indique "
+                "[bold]--incluir-vacios[/bold].\n"
                 "• Por defecto exporta automáticamente un [bold].txt[/bold] sin secuencias ANSI "
-                "en [bold]reports_dir[/bold] (salvo [bold]--no-guardar[/bold] o 0 registros).",
+                "en [bold]reports_dir[/bold] (salvo [bold]--no-guardar[/bold] o 0 filas).",
                 title="Reglas de Filtrado y Exportación",
                 border_style="yellow",
             )

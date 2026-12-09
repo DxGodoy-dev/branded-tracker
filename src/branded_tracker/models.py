@@ -249,6 +249,8 @@ class CutRateInfo:
     numero: int
     pagado: bool
     tasa: Decimal
+    fecha_inicio: date | None = None
+    fecha_cierre: date | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,6 +329,8 @@ class CutSummary:
     saldo_pendiente_usd: Decimal
     retiros_usd: Decimal
     ganancia_neta_propia_usd: Decimal
+    fecha_inicio: date | None = None
+    fecha_cierre: date | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -356,6 +360,8 @@ class AlertEvaluation:
     progress_ratio: Decimal
     worker_goal_reached: bool
     total_only_reached: bool
+    fecha_inicio: date | None = None
+    fecha_cierre: date | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -395,6 +401,7 @@ class DateFilterSpec:
     start_date: date | None = None
     end_date: date | None = None
     corte_name: str | None = None
+    include_empty_days: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -413,6 +420,7 @@ class WorkerDailyRow:
     total_base_pts: int
     equivalente_usd: Decimal
     tasa_descalificacion_pct: Decimal
+    has_activity: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -432,3 +440,6 @@ class WorkerDailyReport:
     total_base_pts: int
     total_equivalente_usd: Decimal
     total_tasa_descalificacion_pct: Decimal
+    total_days: int = 0
+    active_days: int = 0
+    is_continuous: bool = False

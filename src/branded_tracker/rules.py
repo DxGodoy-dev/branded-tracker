@@ -6,6 +6,7 @@ import calendar
 import re
 from collections import Counter, deque
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
@@ -70,6 +71,91 @@ def resolve_cut_rate(
     if corte_num <= 2:
         return LEGACY_CUT_RATE
     return default_new_rate
+
+
+def resolve_cut_dates(
+    cuts: Sequence[CutRateInfo],
+    transactions: Sequence[StoredTransaction],
+) -> list[CutRateInfo]:
+    """Derive and normalize Fecha Inicio / Fecha Cierre for all cuts without data loss."""
+    min_by_corte: dict[str, date] = {}
+    max_by_corte: dict[str, date] = {}
+    for tx in transactions:
+        prev_min = min_by_corte.get(tx.corte)
+        if prev_min is None or tx.fecha < prev_min:
+            min_by_corte[tx.corte] = tx.fecha
+        prev_max = max_by_corte.get(tx.corte)
+        if prev_max is None or tx.fecha > prev_max:
+            max_by_corte[tx.corte] = tx.fecha
+
+    ordered = sorted(cuts, key=lambda c: c.numero)
+    resolved: list[CutRateInfo] = []
+    prev_close_date: date | None = None
+
+    for cut in ordered:
+        tx_min = min_by_corte.get(cut.corte)
+        tx_max = max_by_corte.get(cut.corte)
+
+        if cut.pagado:
+            f_inicio = (
+                cut.fecha_inicio
+                if cut.fecha_inicio is not None
+                else (tx_min if tx_min is not None else prev_close_date)
+            )
+            f_cierre = (
+                cut.fecha_cierre
+                if cut.fecha_cierre is not None
+                else (tx_max if tx_max is not None else f_inicio)
+            )
+            prev_close_date = f_cierre
+        else:
+            f_inicio = (
+                cut.fecha_inicio
+                if cut.fecha_inicio is not None
+                else (prev_close_date if prev_close_date is not None else tx_min)
+            )
+            f_cierre = None
+            prev_close_date = None
+
+        resolved.append(replace(cut, fecha_inicio=f_inicio, fecha_cierre=f_cierre))
+
+    return resolved
+
+
+def compute_projected_close_date(
+    transactions: Sequence[StoredTransaction],
+    target_corte: str,
+) -> date:
+    """Compute default close date as max(fecha) of transactions belonging to target_corte."""
+    cut_dates = [tx.fecha for tx in transactions if tx.corte == target_corte]
+    if not cut_dates:
+        msg = (
+            f"El corte {target_corte!r} tiene 0 transacciones registradas; "
+            "no se puede proyectar fecha de cierre."
+        )
+        raise ValueError(msg)
+    return max(cut_dates)
+
+
+def compute_cut_elapsed_days(
+    fecha_inicio: date | None,
+    fecha_cierre: date | None,
+    *,
+    last_tx_date: date | None = None,
+    reference_date: date | None = None,
+) -> int | None:
+    """Return inclusive calendar day count for a cut, guarding against clock skew."""
+    if fecha_inicio is None:
+        return None
+    if fecha_cierre is not None:
+        return max(1, (fecha_cierre - fecha_inicio).days + 1)
+
+    today = reference_date if reference_date is not None else date.today()
+    end_candidates = [today, fecha_inicio]
+    if last_tx_date is not None:
+        end_candidates.append(last_tx_date)
+    end_ref = max(end_candidates)
+    return (end_ref - fecha_inicio).days + 1
 
 
 def classify_transaction(
@@ -404,6 +490,8 @@ def summarize_cuts(
             )
             known_names.add(tx_corte)
 
+    ordered_cuts = resolve_cut_dates(ordered_cuts, transactions)
+
     summaries: list[CutSummary] = []
     for cut in ordered_cuts:
         cut_txs = txs_by_corte.get(cut.corte, [])
@@ -467,6 +555,8 @@ def summarize_cuts(
                 saldo_pendiente_usd=saldo_pendiente_usd,
                 retiros_usd=retiros_usd,
                 ganancia_neta_propia_usd=ganancia_neta_propia_usd,
+                fecha_inicio=cut.fecha_inicio,
+                fecha_cierre=cut.fecha_cierre,
             )
         )
 
@@ -523,6 +613,8 @@ def evaluate_threshold_alert(
         progress_ratio=progress_ratio,
         worker_goal_reached=worker_reached,
         total_only_reached=total_only_reached,
+        fecha_inicio=pending_summary.fecha_inicio,
+        fecha_cierre=pending_summary.fecha_cierre,
     )
 
 
@@ -651,6 +743,7 @@ def resolve_date_filter(
     desde: str | None = None,
     hasta: str | None = None,
     todo: bool = False,
+    include_empty_days: bool = False,
     cut_rates: Sequence[CutRateInfo] = (),
     reference_date: date | None = None,
 ) -> DateFilterSpec:
@@ -683,6 +776,7 @@ def resolve_date_filter(
             slug=_sanitize_slug(f"dia_{iso_str}"),
             start_date=target,
             end_date=target,
+            include_empty_days=include_empty_days,
         )
 
     if semana is not None:
@@ -694,6 +788,7 @@ def resolve_date_filter(
             slug=_sanitize_slug(f"semana_{week_code}"),
             start_date=monday,
             end_date=sunday,
+            include_empty_days=include_empty_days,
         )
 
     if mes is not None:
@@ -705,6 +800,7 @@ def resolve_date_filter(
             slug=_sanitize_slug(f"mes_{month_code}"),
             start_date=first_dt,
             end_date=last_dt,
+            include_empty_days=include_empty_days,
         )
 
     if has_range:
@@ -732,6 +828,7 @@ def resolve_date_filter(
             slug=_sanitize_slug(raw_slug),
             start_date=start_dt,
             end_date=end_dt,
+            include_empty_days=include_empty_days,
         )
 
     if todo:
@@ -739,26 +836,38 @@ def resolve_date_filter(
             mode=DateFilterMode.ALL,
             label="Historial completo (todos los cortes)",
             slug="todo_historial",
+            include_empty_days=include_empty_days,
         )
 
     pending_cuts = [c for c in cut_rates if not c.pagado]
     if pending_cuts:
         active = pending_cuts[-1]
+        label = (
+            f"{active.corte} (desde {active.fecha_inicio.isoformat()}, por defecto)"
+            if active.fecha_inicio is not None
+            else f"{active.corte} (por defecto)"
+        )
         return DateFilterSpec(
             mode=DateFilterMode.PENDING_CUT,
-            label=f"{active.corte} (por defecto)",
+            label=label,
             slug=_sanitize_slug(active.corte),
+            start_date=active.fecha_inicio,
+            end_date=None,
             corte_name=active.corte,
+            include_empty_days=True,
         )
 
     return DateFilterSpec(
         mode=DateFilterMode.ALL,
         label="Historial completo (sin corte pendiente activo)",
         slug="todo_historial",
+        include_empty_days=include_empty_days,
     )
 
 
 def _matches_filter(tx: StoredTransaction, spec: DateFilterSpec) -> bool:
+    if spec.mode == DateFilterMode.PENDING_CUT:
+        return spec.corte_name is None or tx.corte == spec.corte_name
     if spec.corte_name is not None and tx.corte != spec.corte_name:
         return False
     if spec.start_date is not None and tx.fecha < spec.start_date:
@@ -766,21 +875,77 @@ def _matches_filter(tx: StoredTransaction, spec: DateFilterSpec) -> bool:
     return not (spec.end_date is not None and tx.fecha > spec.end_date)
 
 
+def _resolve_continuous_dates(
+    filter_spec: DateFilterSpec,
+    grouped: dict[date, list[tuple[Category, WorkerImpact, int | None]]],
+    cut_all_dates: Sequence[date],
+    today: date,
+) -> list[date]:
+    """Build inclusive continuous calendar date sequence according to filter_spec."""
+    if not filter_spec.include_empty_days:
+        return sorted(grouped)
+
+    if filter_spec.mode == DateFilterMode.PENDING_CUT:
+        t_start = filter_spec.start_date
+        if cut_all_dates:
+            min_cut_dt = min(cut_all_dates)
+            t_start = min(t_start, min_cut_dt) if t_start is not None else min_cut_dt
+        if t_start is None:
+            return []
+        end_candidates = [today, t_start]
+        if cut_all_dates:
+            end_candidates.append(max(cut_all_dates))
+        t_end = max(end_candidates)
+        return [t_start + timedelta(days=i) for i in range((t_end - t_start).days + 1)]
+
+    t_start_exp: date | None = None
+    t_end_exp: date | None = None
+    if filter_spec.start_date is not None and filter_spec.end_date is not None:
+        t_start_exp = filter_spec.start_date
+        t_end_exp = filter_spec.end_date
+    elif filter_spec.start_date is not None:
+        t_start_exp = filter_spec.start_date
+        end_candidates = [today, t_start_exp]
+        if grouped:
+            end_candidates.append(max(grouped))
+        t_end_exp = max(end_candidates)
+    elif filter_spec.end_date is not None:
+        if grouped:
+            t_end_exp = filter_spec.end_date
+            t_start_exp = min(min(grouped), t_end_exp)
+    elif grouped:
+        t_start_exp = min(grouped)
+        t_end_exp = max(grouped)
+
+    if t_start_exp is None or t_end_exp is None or t_start_exp > t_end_exp:
+        return []
+    return [t_start_exp + timedelta(days=i) for i in range((t_end_exp - t_start_exp).days + 1)]
+
+
 def build_worker_daily_report(
     transactions: Sequence[StoredTransaction],
     filter_spec: DateFilterSpec,
+    *,
+    reference_date: date | None = None,
 ) -> WorkerDailyReport:
     """Aggregate worker-base daily production excluding bonuses, withdrawals, and no-credit."""
     grouped: dict[date, list[tuple[Category, WorkerImpact, int | None]]] = {}
+    cut_all_dates: list[date] = []
 
     for tx in transactions:
         if not _matches_filter(tx, filter_spec):
             continue
+        if filter_spec.mode == DateFilterMode.PENDING_CUT:
+            cut_all_dates.append(tx.fecha)
         cat, impact = classify_transaction(tx.estado, tx.tipo)
-        # Strict worker-base filter before grouping: prevents ghost zero-point dates.
+        # Strict worker-base filter before grouping: prevents ghost zero-point dates
+        # in sparse mode and avoids counting excluded-only rows as worker activity.
         if impact == WorkerImpact.NO:
             continue
         grouped.setdefault(tx.fecha, []).append((cat, impact, tx.puntos))
+
+    today = reference_date if reference_date is not None else date.today()
+    target_dates = _resolve_continuous_dates(filter_spec, grouped, cut_all_dates, today)
 
     rows: list[WorkerDailyRow] = []
     tot_cant_enc = 0
@@ -793,7 +958,28 @@ def build_worker_daily_report(
     tot_pts_rev = 0
     tot_base_pts = 0
 
-    for dt in sorted(grouped):
+    for dt in target_dates:
+        day_items = grouped.get(dt)
+        if not day_items:
+            rows.append(
+                WorkerDailyRow(
+                    fecha=dt,
+                    cant_encuestas=0,
+                    pts_encuestas=0,
+                    cant_no_calif=0,
+                    pts_no_calif=0,
+                    cant_perfil_poll_quick=0,
+                    pts_perfil_poll_quick=0,
+                    cant_reversiones=0,
+                    reversiones_pts=0,
+                    total_base_pts=0,
+                    equivalente_usd=Decimal("0.00"),
+                    tasa_descalificacion_pct=Decimal("0.00"),
+                    has_activity=False,
+                )
+            )
+            continue
+
         cant_enc = 0
         pts_enc = 0
         cant_nc = 0
@@ -803,7 +989,7 @@ def build_worker_daily_report(
         cant_rev = 0
         pts_rev = 0
 
-        for cat, impact, raw_pts in grouped[dt]:
+        for cat, impact, raw_pts in day_items:
             pts = raw_pts or 0
             if impact == WorkerImpact.REVERSAL:
                 cant_rev += 1
@@ -837,6 +1023,7 @@ def build_worker_daily_report(
                 total_base_pts=day_base,
                 equivalente_usd=day_usd,
                 tasa_descalificacion_pct=day_disq_pct,
+                has_activity=True,
             )
         )
 
@@ -852,6 +1039,7 @@ def build_worker_daily_report(
 
     tot_usd = (Decimal(tot_base_pts) / POINTS_PER_USD).quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
     tot_disq_pct = _calc_disqualification_pct(tot_cant_enc, tot_cant_nc)
+    active_days = sum(1 for row in rows if row.has_activity)
 
     return WorkerDailyReport(
         filter_spec=filter_spec,
@@ -867,4 +1055,7 @@ def build_worker_daily_report(
         total_base_pts=tot_base_pts,
         total_equivalente_usd=tot_usd,
         total_tasa_descalificacion_pct=tot_disq_pct,
+        total_days=len(rows),
+        active_days=active_days,
+        is_continuous=filter_spec.include_empty_days,
     )

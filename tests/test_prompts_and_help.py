@@ -179,10 +179,11 @@ def test_rich_help_global_and_all_subcommands() -> None:
             "--desde",
             "--hasta",
             "--todo",
+            "--incluir-vacios",
             "--no-guardar",
             "YYYY-Www",
         ),
-        "corte": ("branded corte", "--config"),
+        "corte": ("branded corte", "--fecha-cierre", "--config"),
         "auditar": ("branded auditar", "--saldo-actual"),
     }
     for subcmd, markers in sub_expectations.items():

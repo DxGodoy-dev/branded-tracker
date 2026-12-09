@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -12,7 +12,7 @@ import pytest
 from rich.console import Console
 
 from branded_tracker.cli import main
-from branded_tracker.excel_repo import load_workbook_state
+from branded_tracker.excel_repo import close_pending_cut, load_workbook_state
 from branded_tracker.models import (
     CutRateInfo,
     DateFilterMode,
@@ -126,25 +126,46 @@ def test_build_worker_daily_report_excludes_non_worker_and_consolidates_split_da
 ) -> None:
     txs, cuts = load_workbook_state(legacy_workbook_path, Decimal("0.55"))
 
-    # Default pending cut: Corte 2 (Pendiente) = 4,830 pts ($48.30)
+    # Default pending cut: Corte 2 (Pendiente) = 4,830 pts ($48.30), continuous Nov 28..Dec 6
     spec_pending = resolve_date_filter(cut_rates=cuts)
-    rep_pending = build_worker_daily_report(txs, spec_pending)
+    rep_pending = build_worker_daily_report(txs, spec_pending, reference_date=date(2026, 12, 6))
 
     dates_pending = [r.fecha for r in rep_pending.rows]
-    # 2026-11-29 (only Withdrawal + Leaderboard + Elite Survey Bonus) and 2026-12-02 (Withdrawal)
-    # MUST NOT appear!
     assert dates_pending == [
         date(2026, 11, 28),
+        date(2026, 11, 29),
         date(2026, 11, 30),
+        date(2026, 12, 1),
+        date(2026, 12, 2),
         date(2026, 12, 3),
         date(2026, 12, 4),
+        date(2026, 12, 5),
+        date(2026, 12, 6),
     ]
+    assert rep_pending.is_continuous is True
+    assert rep_pending.total_days == 9
+    assert rep_pending.active_days == 4
     assert rep_pending.total_base_pts == 4830
     assert rep_pending.total_equivalente_usd == Decimal("48.30")
 
-    # 2026-11-30 has ONLY a reversal (-68 pts) -> zero-division guard -> 0.00%
-    row_nov30 = rep_pending.rows[1]
+    # 2026-11-29 (Withdrawal + Leaderboard + Elite Survey Bonus) and 2026-12-02 (Withdrawal)
+    # appear only as zero-activity calendar placeholders (no excluded amounts counted).
+    nov29 = rep_pending.rows[1]
+    assert nov29.fecha == date(2026, 11, 29)
+    assert nov29.has_activity is False
+    assert nov29.total_base_pts == 0
+    assert nov29.equivalente_usd == Decimal("0.00")
+    assert nov29.tasa_descalificacion_pct == Decimal("0.00")
+
+    dec2 = rep_pending.rows[4]
+    assert dec2.fecha == date(2026, 12, 2)
+    assert dec2.has_activity is False
+    assert dec2.total_base_pts == 0
+
+    # 2026-11-30 has ONLY a reversal (-68 pts) -> active day with zero-division guard -> 0.00%
+    row_nov30 = rep_pending.rows[2]
     assert row_nov30.fecha == date(2026, 11, 30)
+    assert row_nov30.has_activity is True
     assert row_nov30.cant_reversiones == 1
     assert row_nov30.reversiones_pts == -68
     assert row_nov30.total_base_pts == -68
@@ -161,9 +182,9 @@ def test_build_worker_daily_report_excludes_non_worker_and_consolidates_split_da
             Decimal("0.01")
         )
 
-    # Full history (--todo): 2026-11-28 splits Corte 1 (320) + Corte 2 (12) -> consolidated 332 pts
-    # Excluded-only dates (Nov 8 bonus, Nov 16 sin credito, Nov 20/22/25/29, Dec 2) must be absent
+    # Full history (--todo) without --incluir-vacios stays sparse: excluded-only dates are absent
     rep_all = build_worker_daily_report(txs, resolve_date_filter(todo=True))
+    assert rep_all.is_continuous is False
     dates_all = [r.fecha for r in rep_all.rows]
     assert date(2026, 11, 8) not in dates_all
     assert date(2026, 11, 16) not in dates_all
@@ -224,7 +245,9 @@ def test_legacy_config_without_reports_dir_defaults_to_reports(tmp_path: Path) -
 def test_cli_diario_txt_export_no_ansi_and_no_guardar(
     legacy_workbook_path: Path,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("branded_tracker.cli._current_date", lambda: date(2026, 12, 6))
     reports_dir = tmp_path / "custom_reports"
     cfg_path = tmp_path / "config.json"
     cfg_path.write_text(
@@ -253,7 +276,7 @@ def test_cli_diario_txt_export_no_ansi_and_no_guardar(
     assert "4,818" in out_no_save
     assert not reports_dir.exists()
 
-    # 2. Default saves timestamped .txt without ANSI codes
+    # 2. Default saves timestamped .txt without ANSI codes (continuous Nov 28..Dec 6)
     console_save = Console(record=True, width=140)
     rc_save = main(
         ["diario", "--config", str(cfg_path)],
@@ -272,7 +295,11 @@ def test_cli_diario_txt_export_no_ansi_and_no_guardar(
     assert "4,830" in content
     assert "$48.30" in content
     assert "Elite Survey Bonus" not in content
-    assert "2026-11-29" not in content
+    assert "659" not in content
+    assert "662" not in content
+    assert "32.73" not in content
+    assert "2026-11-29 (-)" in content
+    assert "TOTAL (9 días | 4 con actividad)" in content
 
     # 3. Date with only excluded Withdrawal/Bonus returns 0 rows and creates NO .txt
     console_empty = Console(record=True, width=140)
@@ -299,7 +326,11 @@ def test_format_daily_report_txt_deterministic_timestamp(
     tmp_path: Path,
 ) -> None:
     txs, cuts = load_workbook_state(legacy_workbook_path, Decimal("0.55"))
-    report = build_worker_daily_report(txs, resolve_date_filter(cut_rates=cuts))
+    report = build_worker_daily_report(
+        txs,
+        resolve_date_filter(cut_rates=cuts),
+        reference_date=date(2026, 12, 6),
+    )
     fixed_ts = datetime(2026, 12, 6, 23, 30, 15)
     out = save_daily_report_txt(
         report,
@@ -316,4 +347,122 @@ def test_format_daily_report_txt_deterministic_timestamp(
     assert out.read_text(encoding="utf-8") == txt
     assert "\x1b" not in txt
     assert "Generado: 2026-12-06 23:30:15" in txt
-    assert "TOTAL (4 d)" in txt
+    assert "Cobertura: 9 días calendario (4 con actividad, 5 sin actividad)" in txt
+    assert "TOTAL (9 días | 4 con actividad)" in txt
+    assert "Leyenda: (-)" in txt
+
+
+def test_continuous_timeline_clock_skew_does_not_truncate_future_cut_txs(
+    legacy_workbook_path: Path,
+) -> None:
+    txs, cuts = load_workbook_state(legacy_workbook_path, Decimal("0.55"))
+    spec = resolve_date_filter(cut_rates=cuts, reference_date=date(2026, 12, 1))
+    report = build_worker_daily_report(txs, spec, reference_date=date(2026, 12, 1))
+    assert [r.fecha for r in report.rows] == [
+        date(2026, 11, 28) + timedelta(days=i) for i in range(7)
+    ]
+    assert report.total_base_pts == 4830
+
+
+def test_empty_newly_opened_pending_cut_renders_continuous_zero_days(
+    legacy_workbook_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backup_dir = tmp_path / ".backups"
+    reports_dir = tmp_path / "reports_empty_cut"
+    close_pending_cut(
+        legacy_workbook_path,
+        backup_dir,
+        "Corte 2 (Pendiente)",
+        Decimal("24.15"),
+        Decimal("0.55"),
+    )
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "excel_path": str(legacy_workbook_path),
+                "backup_dir": str(backup_dir),
+                "reports_dir": str(reports_dir),
+                "default_commission_rate": "0.55",
+                "alert_threshold_usd": "100.00",
+                "default_editor": "nano",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr("branded_tracker.cli._current_date", lambda: date(2026, 12, 7))
+    console = Console(record=True, width=140)
+    rc = main(["diario", "--config", str(cfg_path)], console=console)
+    assert rc == 0
+    out = console.export_text()
+    assert "0 días con actividad" in out
+    assert "TOTAL (4 días | 0 con actividad)" in out
+    assert "2026-12-04 (-)" in out
+    assert "2026-12-07 (-)" in out
+    txt_files = list(reports_dir.glob("*.txt"))
+    assert len(txt_files) == 1
+    txt_content = txt_files[0].read_text(encoding="utf-8")
+    assert "\x1b" not in txt_content
+    assert "TOTAL (4 días | 0 con actividad)" in txt_content
+
+
+def test_explicit_filters_with_incluir_vacios_flag(
+    legacy_workbook_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("branded_tracker.cli._current_date", lambda: date(2026, 12, 6))
+    txs, _ = load_workbook_state(legacy_workbook_path, Decimal("0.55"))
+
+    # Without include_empty_days -> sparse (only Nov 30, Dec 3, Dec 4)
+    spec_sparse = resolve_date_filter(semana="2026-W49", include_empty_days=False)
+    rep_sparse = build_worker_daily_report(txs, spec_sparse, reference_date=date(2026, 12, 6))
+    assert [r.fecha for r in rep_sparse.rows] == [
+        date(2026, 11, 30),
+        date(2026, 12, 3),
+        date(2026, 12, 4),
+    ]
+    assert rep_sparse.is_continuous is False
+
+    # With include_empty_days=True -> full 7-day ISO week Mon..Sun
+    spec_full = resolve_date_filter(semana="2026-W49", include_empty_days=True)
+    rep_full = build_worker_daily_report(txs, spec_full, reference_date=date(2026, 12, 6))
+    assert len(rep_full.rows) == 7
+    assert rep_full.total_days == 7
+    assert rep_full.active_days == 3
+    assert rep_full.is_continuous is True
+    assert rep_full.total_base_pts == 4818
+
+    # CLI --semana --incluir-vacios --no-guardar
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "excel_path": str(legacy_workbook_path),
+                "backup_dir": str(tmp_path / ".backups"),
+                "reports_dir": str(tmp_path / "reports"),
+                "default_commission_rate": "0.55",
+                "alert_threshold_usd": "100.00",
+                "default_editor": "nano",
+            }
+        ),
+        encoding="utf-8",
+    )
+    console = Console(record=True, width=140)
+    rc = main(
+        [
+            "diario",
+            "--semana",
+            "2026-W49",
+            "--incluir-vacios",
+            "--no-guardar",
+            "--config",
+            str(cfg_path),
+        ],
+        console=console,
+    )
+    assert rc == 0
+    assert "TOTAL (7 días | 3 con actividad)" in console.export_text()

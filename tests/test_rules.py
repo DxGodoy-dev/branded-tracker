@@ -6,6 +6,8 @@ from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
+import pytest
+
 from branded_tracker.excel_repo import load_workbook_state
 from branded_tracker.models import (
     CutRateInfo,
@@ -16,11 +18,16 @@ from branded_tracker.models import (
     TransactionStatus,
 )
 from branded_tracker.rules import (
+    build_worker_daily_report,
     classify_rejected_records,
     compute_conciliation,
+    compute_cut_elapsed_days,
+    compute_projected_close_date,
     detect_date_gap,
     evaluate_threshold_alert,
+    resolve_cut_dates,
     resolve_cut_rate,
+    resolve_date_filter,
     summarize_cuts,
 )
 
@@ -329,10 +336,138 @@ def test_summarize_cuts_includes_empty_pending_cut() -> None:
     cuts = [
         CutRateInfo("Corte 1 (Pagado)", 1, True, Decimal("0.50")),
         CutRateInfo("Corte 2 (Pagado)", 2, True, Decimal("0.50")),
-        CutRateInfo("Corte 3 (Pendiente)", 3, False, Decimal("0.55")),
+        CutRateInfo(
+            "Corte 3 (Pendiente)",
+            3,
+            False,
+            Decimal("0.55"),
+            fecha_inicio=date(2026, 12, 4),
+            fecha_cierre=None,
+        ),
     ]
     summaries = summarize_cuts([], cuts)
     assert len(summaries) == 3
     assert summaries[2].corte == "Corte 3 (Pendiente)"
     assert summaries[2].tasa == Decimal("0.55")
     assert summaries[2].registros == 0
+    assert summaries[2].fecha_inicio == date(2026, 12, 4)
+    assert summaries[2].fecha_cierre is None
+
+
+def test_resolve_cut_dates_historical_migration_and_split_day(
+    legacy_workbook_path: Path,
+) -> None:
+    txs, _ = load_workbook_state(legacy_workbook_path, Decimal("0.55"))
+    raw_cuts = [
+        CutRateInfo("Corte 1 (Pagado)", 1, True, Decimal("0.50")),
+        CutRateInfo("Corte 2 (Pendiente)", 2, False, Decimal("0.50")),
+    ]
+    resolved = resolve_cut_dates(raw_cuts, txs)
+    assert resolved[0].fecha_inicio == date(2026, 11, 2)
+    assert resolved[0].fecha_cierre == date(2026, 11, 28)
+    assert resolved[1].fecha_inicio == date(2026, 11, 28)
+    assert resolved[1].fecha_cierre is None
+
+    # First cut pending without previous cut derives fecha_inicio from its own min(fecha)
+    first_pending_txs = [
+        StoredTransaction(
+            row_number=2,
+            fecha=date(2026, 12, 3),
+            estado=TransactionStatus.APPROVED,
+            tipo="Survey",
+            detalles="Survey Completion",
+            puntos=100,
+            retiro_usd=None,
+            corte="Corte 1 (Pendiente)",
+        )
+    ]
+    first_resolved = resolve_cut_dates(
+        [CutRateInfo("Corte 1 (Pendiente)", 1, False, Decimal("0.55"))],
+        first_pending_txs,
+    )
+    assert first_resolved[0].fecha_inicio == date(2026, 12, 3)
+    assert first_resolved[0].fecha_cierre is None
+
+
+def test_compute_cut_elapsed_days_and_projected_close_date(
+    legacy_workbook_path: Path,
+) -> None:
+    txs, cuts = load_workbook_state(legacy_workbook_path, Decimal("0.55"))
+    assert compute_projected_close_date(txs, "Corte 2 (Pendiente)") == date(2026, 12, 4)
+    with pytest.raises(ValueError, match="0 transacciones"):
+        compute_projected_close_date(txs, "Corte 3 (Pendiente)")
+
+    assert compute_cut_elapsed_days(None, None, reference_date=date(2026, 12, 9)) is None
+    assert compute_cut_elapsed_days(date(2026, 11, 28), date(2026, 12, 4)) == 7
+    assert (
+        compute_cut_elapsed_days(
+            date(2026, 11, 28),
+            None,
+            last_tx_date=date(2026, 12, 4),
+            reference_date=date(2026, 12, 9),
+        )
+        == 12
+    )
+    # Clock skew guard: reference_date earlier than last_tx_date uses last_tx_date
+    assert (
+        compute_cut_elapsed_days(
+            date(2026, 11, 28),
+            None,
+            last_tx_date=date(2026, 12, 4),
+            reference_date=date(2026, 12, 1),
+        )
+        == 7
+    )
+
+    summaries = summarize_cuts(txs, cuts)
+    assert summaries[1].fecha_inicio == date(2026, 11, 28)
+    assert summaries[1].fecha_cierre is None
+    alert = evaluate_threshold_alert(summaries[1], Decimal("100.00"))
+    assert alert.fecha_inicio == date(2026, 11, 28)
+    assert alert.fecha_cierre is None
+
+
+def test_worker_daily_report_active_day_with_net_zero_points() -> None:
+    txs = [
+        StoredTransaction(
+            row_number=2,
+            fecha=date(2026, 12, 1),
+            estado=TransactionStatus.APPROVED,
+            tipo="Survey",
+            detalles="Survey Completion",
+            puntos=68,
+            retiro_usd=None,
+            corte="Corte 3 (Pendiente)",
+        ),
+        StoredTransaction(
+            row_number=3,
+            fecha=date(2026, 12, 1),
+            estado=TransactionStatus.REJECTED_REVERSAL,
+            tipo="Survey",
+            detalles="Survey Completion - Taken On Dec 1",
+            puntos=68,
+            retiro_usd=None,
+            corte="Corte 3 (Pendiente)",
+        ),
+    ]
+    cuts = [
+        CutRateInfo(
+            "Corte 3 (Pendiente)",
+            3,
+            False,
+            Decimal("0.55"),
+            fecha_inicio=date(2026, 11, 30),
+            fecha_cierre=None,
+        )
+    ]
+    spec = resolve_date_filter(cut_rates=cuts)
+    report = build_worker_daily_report(txs, spec, reference_date=date(2026, 12, 2))
+
+    assert [(r.fecha, r.has_activity, r.total_base_pts) for r in report.rows] == [
+        (date(2026, 11, 30), False, 0),
+        (date(2026, 12, 1), True, 0),
+        (date(2026, 12, 2), False, 0),
+    ]
+    assert report.total_days == 3
+    assert report.active_days == 1
+    assert report.is_continuous is True

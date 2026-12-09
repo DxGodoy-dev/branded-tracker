@@ -33,6 +33,7 @@ from branded_tracker.rules import (
     compute_disqualification_metrics,
     format_cut_label,
     parse_cut_label,
+    resolve_cut_dates,
     resolve_cut_rate,
     summarize_cuts,
 )
@@ -76,6 +77,8 @@ DIARIO_HEADERS: tuple[str, ...] = (
 
 RESUMEN_HEADERS: tuple[str, ...] = (
     "Corte",
+    "Fecha Inicio",
+    "Fecha Cierre",
     "Registros",
     "Pts Aprobados Brutos",
     "Reversiones (Pts)",
@@ -103,7 +106,7 @@ _EXCEL_ERROR_TOKENS: tuple[str, ...] = (
     "#NUM!",
 )
 
-_INDEX_RANGE_RE = re.compile(r"'Resumen de Cortes y Pagos'!\$[AJ]\$2:\$[AJ]\$(\d+)")
+_INDEX_RANGE_RE = re.compile(r"'Resumen de Cortes y Pagos'!\$[AL]\$2:\$[AL]\$(\d+)")
 
 _HEADER_FILL = PatternFill(fill_type="solid", start_color="1F4E78", end_color="1F4E78")
 _HEADER_FONT = Font(bold=True, color="FFFFFF")
@@ -145,7 +148,7 @@ def _cell_to_int(val: object) -> int | None:
     return int(dec)
 
 
-def _cell_to_date(val: object, row_idx: int) -> date:
+def _cell_to_date(val: object, row_idx: int, sheet_label: str = SHEET_TRANSACCIONES) -> date:
     """Convert an openpyxl date/datetime/serial/ISO cell value into datetime.date."""
     if isinstance(val, datetime):
         return val.date()
@@ -158,8 +161,29 @@ def _cell_to_date(val: object, row_idx: int) -> date:
     if isinstance(val, str):
         cleaned = val.strip()[:10]
         return date.fromisoformat(cleaned)
-    msg = f"Fecha inválida en Transacciones fila {row_idx}: {val!r}"
+    msg = f"Fecha inválida en {sheet_label} fila {row_idx}: {val!r}"
     raise ValueError(msg)
+
+
+def _cell_to_optional_date(
+    val: object,
+    row_idx: int,
+    sheet_label: str = SHEET_RESUMEN,
+) -> date | None:
+    """Convert a Resumen date cell into datetime.date, treating 'En curso'/blank as None."""
+    if val is None:
+        return None
+    if isinstance(val, str):
+        stripped = val.strip()
+        lowered = stripped.lower()
+        if (
+            not stripped
+            or lowered == "en curso"
+            or stripped in ("—", "-")
+            or stripped.startswith("=")
+        ):
+            return None
+    return _cell_to_date(val, row_idx, sheet_label=sheet_label)
 
 
 def _parse_stored_status(raw: object, row_idx: int) -> TransactionStatus:
@@ -209,7 +233,7 @@ def build_transacciones_formulas(row_idx: int, last_cut_row: int) -> tuple[str, 
     )
     col_i = f'=IF(H{r}="Sí",E{r},IF(H{r}="Reversión",-E{r},0))'
     col_j = (
-        f"=IFERROR((I{r}/100)*INDEX('{SHEET_RESUMEN}'!$J$2:$J${c_last},"
+        f"=IFERROR((I{r}/100)*INDEX('{SHEET_RESUMEN}'!$L$2:$L${c_last},"
         f"MATCH(K{r},'{SHEET_RESUMEN}'!$A$2:$A${c_last},0)),0)"
     )
     return col_g, col_h, col_i, col_j
@@ -225,10 +249,15 @@ def _read_cut_rates_from_resumen(
         for col in range(1, ws_resumen.max_column + 1)
     ]
     rate_col_idx: int | None = None
+    start_col_idx: int | None = None
+    close_col_idx: int | None = None
     for idx, title in enumerate(header_row, start=1):
         if title == "Tasa Comisión":
             rate_col_idx = idx
-            break
+        elif title == "Fecha Inicio":
+            start_col_idx = idx
+        elif title == "Fecha Cierre":
+            close_col_idx = idx
 
     cuts: list[CutRateInfo] = []
     for r in range(2, ws_resumen.max_row + 1):
@@ -248,6 +277,28 @@ def _read_cut_rates_from_resumen(
             raw_rate = ws_resumen.cell(row=r, column=rate_col_idx).value
             existing_rate = _cell_to_decimal(raw_rate)
 
+        fecha_inicio: date | None = None
+        if start_col_idx is not None:
+            try:
+                fecha_inicio = _cell_to_optional_date(
+                    ws_resumen.cell(row=r, column=start_col_idx).value,
+                    r,
+                    SHEET_RESUMEN,
+                )
+            except ValueError:
+                fecha_inicio = None
+
+        fecha_cierre: date | None = None
+        if close_col_idx is not None and pagado:
+            try:
+                fecha_cierre = _cell_to_optional_date(
+                    ws_resumen.cell(row=r, column=close_col_idx).value,
+                    r,
+                    SHEET_RESUMEN,
+                )
+            except ValueError:
+                fecha_cierre = None
+
         resolved_rate = resolve_cut_rate(num, existing_rate, default_new_rate)
         cuts.append(
             CutRateInfo(
@@ -255,6 +306,8 @@ def _read_cut_rates_from_resumen(
                 numero=num,
                 pagado=pagado,
                 tasa=resolved_rate,
+                fecha_inicio=fecha_inicio,
+                fecha_cierre=fecha_cierre,
             )
         )
 
@@ -344,7 +397,7 @@ def load_workbook_state(
                 )
             ]
 
-        return transactions, cuts
+        return transactions, resolve_cut_dates(cuts, transactions)
     finally:
         wb.close()
 
@@ -530,102 +583,119 @@ def _populate_resumen_sheet(
 
     for idx, cut in enumerate(cut_rates, start=2):
         ws.cell(row=idx, column=1, value=cut.corte)
-        c_reg = ws.cell(row=idx, column=2, value=f"=COUNTIF({k_rng},A{idx})")
+
+        c_start = ws.cell(row=idx, column=2, value=cut.fecha_inicio)
+        if cut.fecha_inicio is not None:
+            c_start.number_format = "yyyy-mm-dd"
+        c_start.alignment = Alignment(horizontal="center")
+
+        if cut.pagado and cut.fecha_cierre is not None:
+            c_end = ws.cell(row=idx, column=3, value=cut.fecha_cierre)
+            c_end.number_format = "yyyy-mm-dd"
+        else:
+            c_end = ws.cell(row=idx, column=3, value="En curso")
+        c_end.alignment = Alignment(horizontal="center")
+
+        c_reg = ws.cell(row=idx, column=4, value=f"=COUNTIF({k_rng},A{idx})")
         c_reg.number_format = "#,##0"
 
         c_brut = ws.cell(
             row=idx,
-            column=3,
+            column=5,
             value=f'=SUMIFS({e_rng},{k_rng},A{idx},{b_rng},"Approved")',
         )
         c_brut.number_format = "#,##0"
 
         c_rev = ws.cell(
             row=idx,
-            column=4,
+            column=6,
             value=f'=SUMIFS({i_rng},{k_rng},A{idx},{h_rng},"Reversión")',
         )
         c_rev.number_format = "#,##0"
 
-        c_pnet = ws.cell(row=idx, column=5, value=f"=C{idx}+D{idx}")
+        c_pnet = ws.cell(row=idx, column=7, value=f"=E{idx}+F{idx}")
         c_pnet.number_format = "#,##0"
 
-        c_pusd = ws.cell(row=idx, column=6, value=f"=E{idx}/100")
+        c_pusd = ws.cell(row=idx, column=8, value=f"=G{idx}/100")
         c_pusd.number_format = "#,##0.00"
 
         c_bon = ws.cell(
             row=idx,
-            column=7,
+            column=9,
             value=f'=SUMIFS({e_rng},{k_rng},A{idx},{g_rng},"Bono Semanal/Ranking")',
         )
         c_bon.number_format = "#,##0"
 
         c_rsc = ws.cell(
             row=idx,
-            column=8,
+            column=10,
             value=f'=SUMIFS({e_rng},{k_rng},A{idx},{g_rng},"Rechazada (Sin crédito)")',
         )
         c_rsc.number_format = "#,##0"
 
-        c_base = ws.cell(row=idx, column=9, value=f"=SUMIFS({i_rng},{k_rng},A{idx})")
+        c_base = ws.cell(row=idx, column=11, value=f"=SUMIFS({i_rng},{k_rng},A{idx})")
         c_base.number_format = "#,##0"
 
-        # Column J: literal Tasa Comisión (0.50 for Cortes 1 & 2, 0.55 for >= 3)
-        c_rate = ws.cell(row=idx, column=10, value=cut.tasa)
+        # Column L (12): literal Tasa Comisión (0.50 for Cortes 1 & 2, 0.55 for >= 3)
+        c_rate = ws.cell(row=idx, column=12, value=cut.tasa)
         c_rate.number_format = "0%"
 
-        # Column K: Decoupled from Transacciones!J to prevent circular dependency!
-        c_com = ws.cell(row=idx, column=11, value=f"=(I{idx}/100)*J{idx}")
+        # Column M (13): Decoupled from Transacciones!J to prevent circular dependency!
+        c_com = ws.cell(row=idx, column=13, value=f"=(K{idx}/100)*L{idx}")
         c_com.number_format = "#,##0.00"
 
-        c_pago = ws.cell(row=idx, column=12, value=f"=SUMIFS({l_rng},{k_rng},A{idx})")
+        c_pago = ws.cell(row=idx, column=14, value=f"=SUMIFS({l_rng},{k_rng},A{idx})")
         c_pago.number_format = "#,##0.00"
 
-        c_motiv = ws.cell(row=idx, column=13, value=f"=IF(L{idx}>0,L{idx}-K{idx},0)")
+        c_motiv = ws.cell(row=idx, column=15, value=f"=IF(N{idx}>0,N{idx}-M{idx},0)")
         c_motiv.number_format = "#,##0.00"
 
-        c_pend = ws.cell(row=idx, column=14, value=f"=IF(L{idx}>0,0,K{idx})")
+        c_pend = ws.cell(row=idx, column=16, value=f"=IF(N{idx}>0,0,M{idx})")
         c_pend.number_format = "#,##0.00"
 
-        c_ret = ws.cell(row=idx, column=15, value=f"=SUMIFS({f_rng},{k_rng},A{idx})")
+        c_ret = ws.cell(row=idx, column=17, value=f"=SUMIFS({f_rng},{k_rng},A{idx})")
         c_ret.number_format = "#,##0.00"
 
-        c_gan = ws.cell(row=idx, column=16, value=f"=F{idx}-IF(L{idx}>0,L{idx},K{idx})")
+        c_gan = ws.cell(row=idx, column=18, value=f"=H{idx}-IF(N{idx}>0,N{idx},M{idx})")
         c_gan.number_format = "#,##0.00"
 
-        for col_i in range(1, 17):
+        for col_i in range(1, 19):
             ws.cell(row=idx, column=col_i).border = _CELL_BORDER
 
     # Row t: Acumulado Total
     t = len(cut_rates) + 2
     last_c = t - 1
     ws.cell(row=t, column=1, value="Acumulado Total")
+    c_tot_start = ws.cell(row=t, column=2, value="—")
+    c_tot_start.alignment = Alignment(horizontal="center")
+    c_tot_end = ws.cell(row=t, column=3, value="—")
+    c_tot_end.alignment = Alignment(horizontal="center")
 
     sum_cols_formats: dict[int, str] = {
-        2: "#,##0",
-        3: "#,##0",
         4: "#,##0",
         5: "#,##0",
-        6: "#,##0.00",
+        6: "#,##0",
         7: "#,##0",
-        8: "#,##0",
+        8: "#,##0.00",
         9: "#,##0",
-        11: "#,##0.00",
-        12: "#,##0.00",
+        10: "#,##0",
+        11: "#,##0",
         13: "#,##0.00",
         14: "#,##0.00",
         15: "#,##0.00",
         16: "#,##0.00",
+        17: "#,##0.00",
+        18: "#,##0.00",
     }
     for col_idx, num_fmt in sum_cols_formats.items():
         col_let = get_column_letter(col_idx)
         cell = ws.cell(row=t, column=col_idx, value=f"=SUM({col_let}2:{col_let}{last_c})")
         cell.number_format = num_fmt
 
-    c_eff_rate = ws.cell(row=t, column=10, value=f"=IF(I{t}>0,K{t}/(I{t}/100),0)")
+    c_eff_rate = ws.cell(row=t, column=12, value=f"=IF(K{t}>0,M{t}/(K{t}/100),0)")
     c_eff_rate.number_format = "0.0%"
 
-    for col_i in range(1, 17):
+    for col_i in range(1, 19):
         tot_cell = ws.cell(row=t, column=col_i)
         tot_cell.fill = _TOTAL_FILL
         tot_cell.font = _TOTAL_FONT
@@ -647,13 +717,13 @@ def _populate_resumen_sheet(
     concil_rows: tuple[tuple[str, str, str, str], ...] = (
         (
             "Producción Neta Acumulada (Pts)",
-            f"=E{t}",
+            f"=G{t}",
             "#,##0",
             "Aprobados brutos menos reversiones",
         ),
         (
             "Retiros Realizados (en Pts)",
-            f"=-O{t}*100",
+            f"=-Q{t}*100",
             "#,##0",
             "Equivalente en puntos (100 pts = $1.00)",
         ),
@@ -671,7 +741,7 @@ def _populate_resumen_sheet(
         ),
         (
             "Total Bonos Motivacionales / Extra Otorgados (USD)",
-            f"=M{t}",
+            f"=O{t}",
             "#,##0.00",
             "Control informativo — NO se descuenta al trabajador",
         ),
@@ -693,8 +763,8 @@ def _populate_resumen_sheet(
                 b_cell.fill = _TOTAL_FILL
                 b_cell.font = _TOTAL_FONT
 
-    ws.freeze_panes = "B2"
-    widths = (22, 12, 18, 16, 18, 18, 22, 22, 20, 15, 20, 20, 24, 22, 20, 20)
+    ws.freeze_panes = "D2"
+    widths = (22, 14, 14, 12, 18, 16, 18, 18, 22, 22, 20, 15, 20, 20, 24, 22, 20, 20)
     for col_idx, width in enumerate(widths, start=1):
         ws.column_dimensions[get_column_letter(col_idx)].width = width
 
@@ -750,7 +820,8 @@ def save_workbook_state(
 ) -> Path | None:
     """Persist full workbook state with backup and atomic os.replace."""
     reindexed = [replace(tx, row_number=idx) for idx, tx in enumerate(transactions, start=2)]
-    return _save_workbook_atomically(xlsx_path, backup_dir, reindexed, cut_rates)
+    resolved_cuts = resolve_cut_dates(cut_rates, reindexed)
+    return _save_workbook_atomically(xlsx_path, backup_dir, reindexed, resolved_cuts)
 
 
 def append_transactions(
@@ -778,6 +849,8 @@ def close_pending_cut(
     target_corte: str,
     pago_real_usd: Decimal,
     next_corte_rate: Decimal,
+    *,
+    fecha_cierre: date | None = None,
 ) -> Path | None:
     """Close target_corte (requires >= 1 tx), record payment, and open Corte N+1 (Pendiente)."""
     if pago_real_usd <= Decimal("0"):
@@ -795,6 +868,30 @@ def close_pending_cut(
         msg = (
             f"El corte {target_corte!r} tiene 0 transacciones registradas; "
             "no se puede cerrar un corte vacío."
+        )
+        raise ValueError(msg)
+
+    cut_dates = [existing_txs[i].fecha for i in matching_indices]
+    min_tx_date = min(cut_dates)
+    max_tx_date = max(cut_dates)
+    resolved_close = fecha_cierre if fecha_cierre is not None else max_tx_date
+
+    target_cut = next((c for c in existing_cuts if c.numero == target_num), None)
+    closed_start = (
+        target_cut.fecha_inicio
+        if target_cut is not None and target_cut.fecha_inicio is not None
+        else min_tx_date
+    )
+    if resolved_close < closed_start:
+        msg = (
+            f"La fecha de cierre ({resolved_close.isoformat()}) no puede ser anterior "
+            f"a la fecha de inicio del corte ({closed_start.isoformat()})."
+        )
+        raise ValueError(msg)
+    if resolved_close < max_tx_date:
+        msg = (
+            f"La fecha de cierre ({resolved_close.isoformat()}) no puede ser anterior "
+            f"a la última transacción del corte ({max_tx_date.isoformat()})."
         )
         raise ValueError(msg)
 
@@ -819,6 +916,8 @@ def close_pending_cut(
                     numero=cut.numero,
                     pagado=True,
                     tasa=cut.tasa,
+                    fecha_inicio=closed_start,
+                    fecha_cierre=resolved_close,
                 )
             )
             found_cut = True
@@ -833,6 +932,8 @@ def close_pending_cut(
                 numero=target_num,
                 pagado=True,
                 tasa=preserved_rate,
+                fecha_inicio=closed_start,
+                fecha_cierre=resolved_close,
             )
         )
 
@@ -844,6 +945,8 @@ def close_pending_cut(
             numero=next_num,
             pagado=False,
             tasa=next_rate,
+            fecha_inicio=resolved_close,
+            fecha_cierre=None,
         )
     )
     updated_cuts.sort(key=lambda c: c.numero)
@@ -900,12 +1003,34 @@ def audit_workbook(
             str(ws_res_f.cell(row=1, column=c).value or "").strip()
             for c in range(1, ws_res_f.max_column + 1)
         ]
+        rate_col_idx: int | None = None
+        com_col_idx: int | None = None
+        start_col_idx: int | None = None
+        close_col_idx: int | None = None
+        for idx, title in enumerate(resumen_headers, start=1):
+            if title == "Tasa Comisión":
+                rate_col_idx = idx
+            elif title == "Comisión Calculada (USD)":
+                com_col_idx = idx
+            elif title == "Fecha Inicio":
+                start_col_idx = idx
+            elif title == "Fecha Cierre":
+                close_col_idx = idx
+
         tx_j_header = str(ws_tx_f.cell(row=1, column=10).value or "").strip()
-        schema_migrated = "Tasa Comisión" in resumen_headers and tx_j_header == "Comisión (USD)"
-        if not schema_migrated:
+        has_dynamic_rates = rate_col_idx is not None and tx_j_header == "Comisión (USD)"
+        has_date_cols = start_col_idx is not None and close_col_idx is not None
+        schema_migrated = has_dynamic_rates and has_date_cols
+
+        if not has_dynamic_rates:
             structural_warnings.append(
                 "El libro usa aún el esquema legado (50 % fijo sin columna 'Tasa Comisión'); "
                 "se migrará automáticamente en la próxima escritura."
+            )
+        elif not has_date_cols:
+            structural_warnings.append(
+                "El libro usa el esquema v0.1 (16 columnas sin 'Fecha Inicio'/'Fecha Cierre'); "
+                "se migrará automáticamente a 18 columnas en la próxima escritura."
             )
 
         # Locate Acumulado Total row t in Resumen de Cortes y Pagos
@@ -925,7 +1050,7 @@ def audit_workbook(
         if acumulado_row_t is None:
             formula_errors.append(f"{SHEET_RESUMEN}: No se encontró la fila 'Acumulado Total'.")
 
-        # Scan all 3 sheets for error tokens in formulas and cached values
+        # Scan all 3 sheets for error tokens and forbidden _xlfn. prefixes
         for sheet_name in REQUIRED_SHEETS:
             ws_f = wb_formulas[sheet_name]
             ws_v = wb_values[sheet_name]
@@ -936,9 +1061,27 @@ def audit_workbook(
                     if _contains_error_token(val_f) or _contains_error_token(val_v):
                         coord = f"{sheet_name}!{get_column_letter(c)}{r}"
                         formula_errors.append(f"Error de fórmula/valor detectado en {coord}.")
+                    if (
+                        isinstance(val_f, str)
+                        and val_f.lstrip().startswith("=")
+                        and "_xlfn." in val_f.lower()
+                    ):
+                        coord = f"{sheet_name}!{get_column_letter(c)}{r}"
+                        formula_errors.append(
+                            "Fórmula con prefijo '_xlfn.' incompatible con Google Sheets "
+                            f"en {coord}."
+                        )
+
+        active_index_re = _INDEX_RANGE_RE
+        if rate_col_idx is not None:
+            rate_letter = get_column_letter(rate_col_idx)
+            active_index_re = re.compile(
+                rf"'Resumen de Cortes y Pagos'!\$[A{rate_letter}]\$2:\$[A{rate_letter}]\$(\d+)"
+            )
 
         # Check Transacciones rows: formula presence in G..J, acyclic bounds, orphan cuts
         padded_blank_rows = 0
+        tx_counts_by_corte: dict[str, int] = {}
         for r in range(2, ws_tx_f.max_row + 1):
             row_vals = [ws_tx_f.cell(row=r, column=c).value for c in range(1, 13)]
             if _is_tx_row_empty(row_vals):
@@ -951,8 +1094,8 @@ def audit_workbook(
                     coord = f"{SHEET_TRANSACCIONES}!{get_column_letter(col_idx)}{r}"
                     formula_errors.append(f"Falta fórmula esperada en {coord}.")
 
-            if schema_migrated and acumulado_row_t is not None and isinstance(row_vals[9], str):
-                bounds = [int(m) for m in _INDEX_RANGE_RE.findall(row_vals[9])]
+            if has_dynamic_rates and acumulado_row_t is not None and isinstance(row_vals[9], str):
+                bounds = [int(m) for m in active_index_re.findall(row_vals[9])]
                 if not bounds:
                     formula_errors.append(
                         f"{SHEET_TRANSACCIONES}!J{r}: No contiene fórmula INDEX/MATCH válida."
@@ -964,6 +1107,7 @@ def audit_workbook(
                     )
 
             corte_val = " ".join(str(row_vals[10] or "").split())
+            tx_counts_by_corte[corte_val] = tx_counts_by_corte.get(corte_val, 0) + 1
             if corte_val not in resumen_cut_names:
                 formula_errors.append(
                     f"{SHEET_TRANSACCIONES}!K{r}: Corte huérfano {corte_val!r} "
@@ -983,19 +1127,87 @@ def audit_workbook(
                 "(exportación Google Sheets)."
             )
 
-        # Check Resumen!K decoupling in migrated schema
-        if schema_migrated and acumulado_row_t is not None:
+        # Check Resumen Comisión Calculada decoupling in 16-col & 18-col schemas
+        if has_dynamic_rates and acumulado_row_t is not None:
+            eff_com_col = com_col_idx if com_col_idx is not None else (13 if has_date_cols else 11)
+            eff_com_letter = get_column_letter(eff_com_col)
             for r in range(2, acumulado_row_t):
-                k_formula = ws_res_f.cell(row=r, column=11).value
+                k_formula = ws_res_f.cell(row=r, column=eff_com_col).value
                 if not isinstance(k_formula, str) or not k_formula.startswith("="):
                     formula_errors.append(
-                        f"{SHEET_RESUMEN}!K{r}: Falta fórmula en Comisión Calculada."
+                        f"{SHEET_RESUMEN}!{eff_com_letter}{r}: Falta fórmula en Comisión Calculada."
                     )
                 elif SHEET_TRANSACCIONES.lower() in k_formula.lower():
                     formula_errors.append(
-                        f"{SHEET_RESUMEN}!K{r}: Referencia prohibida a {SHEET_TRANSACCIONES}!J "
-                        "(riesgo de referencia circular)."
+                        f"{SHEET_RESUMEN}!{eff_com_letter}{r}: Referencia prohibida a "
+                        f"{SHEET_TRANSACCIONES}!J (riesgo de referencia circular)."
                     )
+
+        # Check Resumen Fecha Inicio / Fecha Cierre integrity in 18-col schema
+        if (
+            has_date_cols
+            and start_col_idx is not None
+            and close_col_idx is not None
+            and acumulado_row_t is not None
+        ):
+            for r in range(2, acumulado_row_t):
+                corte_label = " ".join(str(ws_res_f.cell(row=r, column=1).value or "").split())
+                if not corte_label:
+                    continue
+                try:
+                    num, pagado = parse_cut_label(corte_label)
+                except ValueError:
+                    continue
+
+                raw_start = ws_res_f.cell(row=r, column=start_col_idx).value
+                raw_close = ws_res_f.cell(row=r, column=close_col_idx).value
+
+                if isinstance(raw_start, str) and raw_start.lstrip().startswith("="):
+                    formula_errors.append(
+                        f"{SHEET_RESUMEN}!B{r}: Fecha Inicio no debe usar fórmulas."
+                    )
+                    continue
+                if isinstance(raw_close, str) and raw_close.lstrip().startswith("="):
+                    formula_errors.append(
+                        f"{SHEET_RESUMEN}!C{r}: Fecha Cierre no debe usar fórmulas."
+                    )
+                    continue
+
+                try:
+                    start_dt = _cell_to_optional_date(raw_start, r, SHEET_RESUMEN)
+                except ValueError as exc:
+                    formula_errors.append(f"{SHEET_RESUMEN}!B{r}: {exc}")
+                    start_dt = None
+
+                tx_count = tx_counts_by_corte.get(corte_label, 0)
+                if start_dt is None and not (not pagado and num == 1 and tx_count == 0):
+                    formula_errors.append(
+                        f"{SHEET_RESUMEN}!B{r}: Falta Fecha Inicio válida para {corte_label!r}."
+                    )
+
+                if pagado:
+                    try:
+                        close_dt = _cell_to_optional_date(raw_close, r, SHEET_RESUMEN)
+                    except ValueError as exc:
+                        formula_errors.append(f"{SHEET_RESUMEN}!C{r}: {exc}")
+                        close_dt = None
+                    if close_dt is None:
+                        formula_errors.append(
+                            f"{SHEET_RESUMEN}!C{r}: El corte pagado {corte_label!r} "
+                            "debe tener Fecha Cierre válida."
+                        )
+                    elif start_dt is not None and start_dt > close_dt:
+                        formula_errors.append(
+                            f"{SHEET_RESUMEN}!B{r}:C{r}: Fecha Inicio ({start_dt.isoformat()}) "
+                            f"es posterior a Fecha Cierre ({close_dt.isoformat()})."
+                        )
+                else:
+                    close_str = str(raw_close or "").strip()
+                    if close_str and close_str.lower() != "en curso":
+                        formula_errors.append(
+                            f"{SHEET_RESUMEN}!C{r}: El corte pendiente {corte_label!r} "
+                            f"debe indicar 'En curso' (encontrado {raw_close!r})."
+                        )
     finally:
         wb_formulas.close()
         wb_values.close()

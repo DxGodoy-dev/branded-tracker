@@ -11,9 +11,10 @@ CLI en Python (gestionada con `uv`) para automatizar el registro contable, dedup
 - **Deduplicación determinística en 2 capas con protección de ráfagas:**
   - **Capa 1 (Intra-pegado):** Recorta páginas repetidas o solapamientos diversos entre bloques separados por encabezados, protegiendo ráfagas idénticas (`Gift 2 Points`).
   - **Capa 2 (Contra `.xlsx`):** Anclaje contiguo sobre la cola del Excel exigiendo longitud mínima `L >= 2` **y** diversidad mínima de 2 huellas distintas (`len(set(anchor_keys)) >= 2`), evitando omisiones silenciosas cuando la cola termina en ráfagas homogéneas.
-- **Protección de tasas históricas y grafo acíclico en Google Sheets:**
+- **Protección de tasas históricas, fechas por corte y grafo acíclico en Google Sheets:**
   - Conserva la tasa del **50 %** en `Corte 1` y `Corte 2`, aplicando **55 %** (configurable en `config.json`) a partir del `Corte 3` en adelante.
-  - Fórmulas estándar (`IF`, `OR`, `IFERROR`, `SUMIFS`, `COUNTIFS`, `INDEX`, `MATCH`) con rango `INDEX/MATCH` estrictamente acotado a los cortes reales (`$2:${t-1}`) y `Resumen!K` desacoplado (`=(I{r}/100)*J{r}`) para cero referencias circulares.
+  - Registra `Fecha Inicio` y `Fecha Cierre` (`"En curso"` en cortes pendientes) como valores limpios en `Resumen de Cortes y Pagos` (18 columnas, cero `MINIFS`/`MAXIFS` ni `_xlfn.`), propagando automáticamente la `Fecha Cierre` de `Corte N` como `Fecha Inicio` de `Corte N+1`.
+  - Fórmulas estándar (`IF`, `OR`, `IFERROR`, `SUMIFS`, `COUNTIFS`, `INDEX`, `MATCH`) con rango `INDEX/MATCH` estrictamente acotado a los cortes reales (`$2:${t-1}`) y `Resumen!M` desacoplado (`=(K{r}/100)*L{r}`) para cero referencias circulares.
 - **Persistencia segura:** Respaldo automático con timestamp en `.backups/` y escritura atómica POSIX en el mismo directorio del `.xlsx` (`os.replace` sin errores `EXDEV` en contenedores Linux/Crostini).
 
 ---
@@ -54,7 +55,7 @@ Ejecute `uv run branded --help` (o `uv run branded <subcomando> --help`) para co
 ```bash
 uv run branded estado
 ```
-Muestra el progreso del corte pendiente hacia `$100.00 USD`, comisión acumulada, saldo teórico en plataforma y las últimas 3 filas registradas como referencia de anclaje.
+Muestra el progreso del corte pendiente hacia `$100.00 USD`, su periodo (`Inicio` / `Cierre: En curso` y días transcurridos), comisión acumulada, saldo teórico en plataforma y las últimas 3 filas registradas como referencia de anclaje.
 
 ### 2. Cargar nuevas transacciones desde Branded Surveys
 ```bash
@@ -68,24 +69,26 @@ Incluye **alerta bloqueante** si el `.xlsx` configurado no existe o tiene `0` tr
 
 ### 3. Reporte diario operativo del trabajador (`branded diario`)
 ```bash
-# Por defecto: muestra el corte (Pendiente) activo y exporta .txt sin ANSI en reports/
+# Por defecto: línea de tiempo continua del corte (Pendiente) activo desde Fecha Inicio hasta hoy
 uv run branded diario
 
 # Filtros disponibles (mutuamente excluyentes)
 uv run branded diario --dia ayer
 uv run branded diario --semana actual
-uv run branded diario --semana 2026-W49
+uv run branded diario --semana 2026-W49 --incluir-vacios
 uv run branded diario --mes 2026-12 --no-guardar
 uv run branded diario --desde 2026-11-26 --hasta 2026-12-04
 uv run branded diario --todo
 ```
-Muestra únicamente la **producción base del trabajador** (excluye `Withdrawal`, bonos `Elite Badge Bonus` / `Elite Survey Bonus` / `Leaderboard` y `Rejected (Sin crédito)`), desglosando encuestas completadas, no calificadas (`Gift` / `Survey OQ`), `Profile Survey` / `Poll` / `Quick Question`, reversiones, **Total Base del Día**, **Equivalente USD** (`pts / 100`) y **% Descalificación**. Guarda automáticamente un `.txt` limpio con timestamp en `reports_dir` (salvo `--no-guardar` o si el filtro tiene 0 registros).
+Sin filtros, genera una línea de tiempo **continua sin huecos** desde la `Fecha Inicio` del corte pendiente hasta hoy (mostrando `0` / `$0.00` / `(-)` en días sin actividad de base trabajador y el resumen `TOTAL (X días | Y con actividad)`). Con filtros explícitos muestra por defecto solo días con actividad, salvo que se añada `--incluir-vacios`. Mantiene estrictamente fuera `Withdrawal`, bonos `Elite Badge Bonus` / `Elite Survey Bonus` / `Leaderboard` y `Rejected (Sin crédito)`. Guarda automáticamente un `.txt` limpio sin ANSI en `reports_dir` (salvo `--no-guardar` o filtros explícitos con 0 filas).
 
 ### 4. Liquidar y cerrar un corte pendiente
 ```bash
 uv run branded corte
+# Opcional: especificar fecha de cierre manual (>= inicio y >= última tx del corte)
+uv run branded corte --fecha-cierre 2026-12-05
 ```
-Presenta desglose diario y por categoría del corte pendiente, solicita el monto real pagado (`Enter` para comisión exacta o monto personalizado registrando diferencia informativa en `Bono Motivacional / Extra Otorgado`), marca el corte como `(Pagado)` y habilita automáticamente el siguiente corte `(Pendiente)`.
+Presenta el periodo (`Inicio` y `Cierre proyectado`), desglose diario y por categoría del corte pendiente, solicita el monto real pagado (`Enter` para comisión exacta o monto personalizado registrando diferencia informativa en `Bono Motivacional / Extra Otorgado`), marca el corte como `(Pagado)` con su `Fecha Cierre` y habilita automáticamente `Corte N+1 (Pendiente)` asignándole `Fecha Inicio = Fecha Cierre de Corte N`.
 
 ### 5. Auditar integridad del libro `.xlsx` (solo lectura)
 ```bash

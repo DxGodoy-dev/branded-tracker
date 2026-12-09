@@ -40,8 +40,9 @@ def _format_usd_signed(amount: Decimal) -> str:
 
 
 def _row_to_cells(row: WorkerDailyRow) -> tuple[str, ...]:
+    fecha_cell = row.fecha.isoformat() if row.has_activity else f"{row.fecha.isoformat()} (-)"
     return (
-        row.fecha.isoformat(),
+        fecha_cell,
         f"{row.cant_encuestas:,}",
         f"{row.pts_encuestas:,}",
         f"{row.cant_no_calif:,}",
@@ -57,8 +58,13 @@ def _row_to_cells(row: WorkerDailyRow) -> tuple[str, ...]:
 
 
 def _totals_to_cells(report: WorkerDailyReport) -> tuple[str, ...]:
+    if report.is_continuous:
+        day_word = "día" if report.total_days == 1 else "días"
+        total_label = f"TOTAL ({report.total_days} {day_word} | {report.active_days} con actividad)"
+    else:
+        total_label = f"TOTAL ({len(report.rows)} d)"
     return (
-        f"TOTAL ({len(report.rows)} d)",
+        total_label,
         f"{report.total_cant_encuestas:,}",
         f"{report.total_pts_encuestas:,}",
         f"{report.total_cant_no_calif:,}",
@@ -96,7 +102,7 @@ def render_daily_report(console: Console, report: WorkerDailyReport) -> None:
         title=f"Resumen Diario Operativo (Base Trabajador) — {report.filter_spec.label}",
         border_style="cyan",
     )
-    table.add_column("Fecha", style="bold")
+    table.add_column("Fecha", style="bold", no_wrap=True)
     table.add_column("Enc.", justify="right")
     table.add_column("Pts Enc.", justify="right")
     table.add_column("No Cal.", justify="right")
@@ -110,14 +116,25 @@ def render_daily_report(console: Console, report: WorkerDailyReport) -> None:
     table.add_column("% Descalif.", justify="right", style="yellow")
 
     for row in report.rows:
-        table.add_row(*_row_to_cells(row))
+        cells = _row_to_cells(row)
+        if row.has_activity:
+            table.add_row(*cells)
+        else:
+            table.add_row(*(f"[dim]{cell}[/dim]" for cell in cells))
 
     table.add_section()
     totals = _totals_to_cells(report)
     table.add_row(*(f"[bold]{cell}[/bold]" for cell in totals))
 
     console.print(table)
+    if report.is_continuous and report.active_days == 0:
+        console.print(
+            "[yellow]Aún no hay actividad de base trabajador registrada en este periodo "
+            "(0 días con actividad).[/yellow]"
+        )
     console.print(f"[dim]{_EXCLUSION_NOTE}[/dim]")
+    if any(not row.has_activity for row in report.rows):
+        console.print("[dim]Leyenda: (-) = Día calendario sin actividad de base trabajador.[/dim]")
 
 
 def _format_txt_row(cells: tuple[str, ...], widths: list[int]) -> str:
@@ -147,15 +164,26 @@ def format_daily_report_txt(
         f"Generado: {generated_at.strftime('%Y-%m-%d %H:%M:%S')}",
         f"Libro:    {excel_name}",
         f"Filtro:   {report.filter_spec.label}",
-        (
-            "Regla:    Solo Base del Trabajador "
-            "(excluye retiros, bonos semanales/ranking y rechazadas sin crédito)"
-        ),
-        "",
-        border,
-        _format_txt_row(_HEADERS, widths),
-        border,
     ]
+    if report.is_continuous:
+        day_word = "día" if report.total_days == 1 else "días"
+        inactive_days = report.total_days - report.active_days
+        lines.append(
+            f"Cobertura:{' '}{report.total_days} {day_word} calendario "
+            f"({report.active_days} con actividad, {inactive_days} sin actividad)"
+        )
+    lines.extend(
+        [
+            (
+                "Regla:    Solo Base del Trabajador "
+                "(excluye retiros, bonos semanales/ranking y rechazadas sin crédito)"
+            ),
+            "",
+            border,
+            _format_txt_row(_HEADERS, widths),
+            border,
+        ]
+    )
     for row_cells in data_rows:
         lines.append(_format_txt_row(row_cells, widths))
     lines.append(border)
@@ -163,6 +191,8 @@ def format_daily_report_txt(
     lines.append(border)
     lines.append("")
     lines.append("Abreviaturas: PPQ = Profile Survey / Poll / Quick Question; NC = No Calificadas.")
+    if any(not row.has_activity for row in report.rows):
+        lines.append("Leyenda: (-) = Día calendario sin actividad de base trabajador.")
     return "\n".join(lines) + "\n"
 
 

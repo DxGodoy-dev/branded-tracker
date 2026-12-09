@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -53,6 +54,8 @@ from branded_tracker.rules import (
     classify_rejected_records,
     classify_transaction,
     compute_conciliation,
+    compute_cut_elapsed_days,
+    compute_projected_close_date,
     detect_date_gap,
     evaluate_threshold_alert,
     format_cut_label,
@@ -62,6 +65,30 @@ from branded_tracker.rules import (
 )
 
 PromptFunc = Callable[[str], str]
+_STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _current_date() -> date:
+    """Return current calendar date (isolated helper for deterministic CLI tests)."""
+    return date.today()
+
+
+def _format_days_count(days: int, *, elapsed: bool = False) -> str:
+    if elapsed:
+        return "1 día transcurrido" if days == 1 else f"{days} días transcurridos"
+    return "1 día" if days == 1 else f"{days} días"
+
+
+def _parse_strict_iso_date(raw: str) -> date:
+    cleaned = raw.strip()
+    if not _STRICT_ISO_DATE_RE.match(cleaned):
+        msg = f"Fecha de cierre inválida: {raw!r}. Use formato estricto YYYY-MM-DD."
+        raise ValueError(msg)
+    try:
+        return date.fromisoformat(cleaned)
+    except ValueError as exc:
+        msg = f"Fecha de cierre inexistente en calendario: {raw!r}."
+        raise ValueError(msg) from exc
 
 
 def _format_rate_pct(rate: Decimal) -> str:
@@ -271,7 +298,13 @@ def _build_ascii_bar(ratio: Decimal, width: int = 30) -> str:
     return "█" * filled + "░" * (width - filled)
 
 
-def _render_progress_and_alerts(console: Console, evaluation: AlertEvaluation) -> None:
+def _render_progress_and_alerts(
+    console: Console,
+    evaluation: AlertEvaluation,
+    *,
+    elapsed_days: int | None = None,
+    previous_paid_summary: CutSummary | None = None,
+) -> None:
     """Render progress bar toward $100 USD and trigger primary/secondary alerts."""
     pct_num = (evaluation.progress_ratio * Decimal("100")).quantize(
         Decimal("0.1"), rounding=ROUND_HALF_UP
@@ -280,8 +313,22 @@ def _render_progress_and_alerts(console: Console, evaluation: AlertEvaluation) -
     rate_str = _format_rate_pct(evaluation.tasa)
     comision_fmt = _format_usd(evaluation.comision_acumulada_usd)
 
+    if evaluation.fecha_inicio is not None:
+        days_suffix = (
+            f" ({_format_days_count(elapsed_days, elapsed=True)})"
+            if elapsed_days is not None
+            else ""
+        )
+        date_line = (
+            f"Inicio: [bold]{evaluation.fecha_inicio.isoformat()}[/bold] | "
+            f"Cierre: [bold]En curso[/bold]{days_suffix}"
+        )
+    else:
+        date_line = "Inicio: [dim]Sin registros aún[/dim] | Cierre: [bold]En curso[/bold]"
+
     progress_lines = [
         f"[bold]{evaluation.corte}[/bold] (Tasa activa: [bold cyan]{rate_str}[/bold cyan])",
+        date_line,
         f"[{bar}] [bold]{pct_num}%[/bold] hacia {_format_usd(evaluation.threshold_usd)} USD",
         (
             f"Base Neta Trabajador: [bold]{evaluation.base_trabajador_pts:,}[/bold] / "
@@ -295,6 +342,16 @@ def _render_progress_and_alerts(console: Console, evaluation: AlertEvaluation) -
             f"({_format_usd(evaluation.produccion_total_usd)} USD)"
         ),
     ]
+    if (
+        previous_paid_summary is not None
+        and previous_paid_summary.fecha_inicio is not None
+        and previous_paid_summary.fecha_cierre is not None
+    ):
+        progress_lines.append(
+            f"[dim]Último corte cerrado: {previous_paid_summary.corte} "
+            f"({previous_paid_summary.fecha_inicio.isoformat()} a "
+            f"{previous_paid_summary.fecha_cierre.isoformat()})[/dim]"
+        )
     console.print(
         Panel(
             "\n".join(progress_lines),
@@ -743,10 +800,25 @@ def cmd_cargar(
                 _render_balance_check(console, conciliation.saldo_teorico_pts, int(args.saldo))
             pending_summaries = [s for s in summaries if "Pendiente" in s.corte]
             if pending_summaries:
-                alert_eval = evaluate_threshold_alert(
-                    pending_summaries[-1], config.alert_threshold_usd
+                pending_sum = pending_summaries[-1]
+                paid_summaries = [s for s in summaries if "(Pagado)" in s.corte]
+                last_cut_tx = max(
+                    (tx.fecha for tx in existing_txs if tx.corte == pending_sum.corte),
+                    default=None,
                 )
-                _render_progress_and_alerts(console, alert_eval)
+                elapsed = compute_cut_elapsed_days(
+                    pending_sum.fecha_inicio,
+                    pending_sum.fecha_cierre,
+                    last_tx_date=last_cut_tx,
+                    reference_date=_current_date(),
+                )
+                alert_eval = evaluate_threshold_alert(pending_sum, config.alert_threshold_usd)
+                _render_progress_and_alerts(
+                    console,
+                    alert_eval,
+                    elapsed_days=elapsed,
+                    previous_paid_summary=paid_summaries[-1] if paid_summaries else None,
+                )
         return 0
 
     preview_table = Table(title="Vista Previa de Filas Nuevas a Guardar", border_style="green")
@@ -839,8 +911,24 @@ def cmd_cargar(
         (s for s in summaries if s.corte == pending_cut.corte),
         summaries[-1],
     )
+    paid_summaries = [s for s in summaries if "(Pagado)" in s.corte]
+    last_cut_tx = max(
+        (tx.fecha for tx in final_txs if tx.corte == pending_summary.corte),
+        default=None,
+    )
+    elapsed = compute_cut_elapsed_days(
+        pending_summary.fecha_inicio,
+        pending_summary.fecha_cierre,
+        last_tx_date=last_cut_tx,
+        reference_date=_current_date(),
+    )
     alert_eval = evaluate_threshold_alert(pending_summary, config.alert_threshold_usd)
-    _render_progress_and_alerts(console, alert_eval)
+    _render_progress_and_alerts(
+        console,
+        alert_eval,
+        elapsed_days=elapsed,
+        previous_paid_summary=paid_summaries[-1] if paid_summaries else None,
+    )
     return 0
 
 
@@ -849,8 +937,21 @@ def _render_corte_breakdown(
     transactions: Sequence[StoredTransaction],
     cut_rates: Sequence[CutRateInfo],
     pending_summary: CutSummary,
+    *,
+    projected_close: date | None = None,
+    cut_days: int | None = None,
 ) -> None:
     """Render daily and category breakdown for the active pending cut."""
+    if pending_summary.fecha_inicio is not None and projected_close is not None:
+        days_txt = f" ({_format_days_count(cut_days)})" if cut_days is not None else ""
+        console.print(
+            Panel(
+                f"Inicio: [bold]{pending_summary.fecha_inicio.isoformat()}[/bold] | "
+                f"Cierre proyectado: [bold]{projected_close.isoformat()}[/bold]{days_txt}",
+                title=f"Periodo del Corte — {pending_summary.corte}",
+                border_style="cyan",
+            )
+        )
     daily_rows = [
         d
         for d in build_daily_breakdowns(transactions, cut_rates)
@@ -956,11 +1057,24 @@ def _render_corte_breakdown(
 
 
 def cmd_corte(
+    args: argparse.Namespace,
     config: AppConfig,
     console: Console,
     prompter: _InteractivePrompter,
 ) -> int:
     """Execute 'branded corte' settlement workflow."""
+    raw_close_arg: str | None = getattr(args, "fecha_cierre", None)
+    manual_close_date: date | None = None
+    if raw_close_arg is not None:
+        try:
+            manual_close_date = _parse_strict_iso_date(raw_close_arg)
+        except ValueError as exc:
+            console.print(f"[bold red]Fecha de cierre inválida:[/bold red] {exc}")
+            console.print(
+                "[dim]Consulte [cyan]branded corte --help[/cyan] para ver el formato válido.[/dim]"
+            )
+            return 2
+
     if not config.excel_path.exists():
         console.print(
             Panel(
@@ -1000,7 +1114,32 @@ def cmd_corte(
         )
         return 1
 
-    _render_corte_breakdown(console, transactions, cut_rates, pending_summary)
+    default_close = compute_projected_close_date(transactions, active_cut.corte)
+    projected_close = manual_close_date if manual_close_date is not None else default_close
+    if pending_summary.fecha_inicio is not None and projected_close < pending_summary.fecha_inicio:
+        console.print(
+            f"[bold red]Fecha de cierre inválida:[/bold red] "
+            f"{projected_close.isoformat()} es anterior a la fecha de inicio "
+            f"del corte ({pending_summary.fecha_inicio.isoformat()})."
+        )
+        return 2
+    if projected_close < default_close:
+        console.print(
+            f"[bold red]Fecha de cierre inválida:[/bold red] "
+            f"{projected_close.isoformat()} es anterior a la última transacción "
+            f"del corte ({default_close.isoformat()})."
+        )
+        return 2
+
+    cut_days = compute_cut_elapsed_days(pending_summary.fecha_inicio, projected_close)
+    _render_corte_breakdown(
+        console,
+        transactions,
+        cut_rates,
+        pending_summary,
+        projected_close=projected_close,
+        cut_days=cut_days,
+    )
 
     exact_rounded = pending_summary.comision_calculada_usd.quantize(
         TWO_PLACES, rounding=ROUND_HALF_UP
@@ -1013,10 +1152,18 @@ def cmd_corte(
     bono_extra = pago_real_usd - pending_summary.comision_calculada_usd
     closed_label = format_cut_label(active_cut.numero, True)
     rate_label = _format_rate_pct(active_cut.tasa)
+    period_line = (
+        f"Periodo: Inicio [bold]{pending_summary.fecha_inicio.isoformat()}[/bold] | "
+        f"Cierre proyectado: [bold]{projected_close.isoformat()}[/bold] "
+        f"({_format_days_count(cut_days)})\n"
+        if pending_summary.fecha_inicio is not None and cut_days is not None
+        else ""
+    )
     console.print(
         Panel(
             f"Corte a cerrar: [bold]{active_cut.corte}[/bold] -> "
             f"[bold green]{closed_label}[/bold green]\n"
+            f"{period_line}"
             f"Comisión Calculada ({rate_label}): "
             f"{_format_usd(pending_summary.comision_calculada_usd)} USD\n"
             f"Pago Real a Registrar: [bold yellow]{_format_usd(pago_real_usd)} USD[/bold yellow]\n"
@@ -1037,17 +1184,26 @@ def cmd_corte(
         active_cut.corte,
         pago_real_usd,
         config.default_commission_rate,
+        fecha_cierre=projected_close,
     )
     next_cut_num = active_cut.numero + 1
     next_rate = resolve_cut_rate(next_cut_num, None, config.default_commission_rate)
     if backup_path is not None:
         console.print(f"[dim]Respaldo creado en: {backup_path}[/dim]")
+    closed_range = (
+        f" ({pending_summary.fecha_inicio.isoformat()} a {projected_close.isoformat()}, "
+        f"{_format_days_count(cut_days)})"
+        if pending_summary.fecha_inicio is not None and cut_days is not None
+        else ""
+    )
     console.print(
         Panel(
-            f"• [bold green]{closed_label}[/bold green] cerrado con pago "
+            f"• [bold green]{closed_label}[/bold green]{closed_range} cerrado con pago "
             f"{_format_usd(pago_real_usd)} USD.\n"
             f"• Habilitado [bold cyan]{format_cut_label(next_cut_num, False)}[/bold cyan] "
-            f"con tasa activa del [bold]{_format_rate_pct(next_rate)}[/bold].",
+            f"— Inicio: [bold]{projected_close.isoformat()}[/bold] | "
+            f"Cierre: [bold]En curso[/bold] | "
+            f"Tasa activa: [bold]{_format_rate_pct(next_rate)}[/bold].",
             title="Corte Liquidado Exitosamente",
             border_style="bold green",
         )
@@ -1072,16 +1228,45 @@ def cmd_estado(config: AppConfig, console: Console) -> int:
     summaries = summarize_cuts(transactions, cut_rates)
     conciliation = compute_conciliation(summaries)
 
+    paid_summaries = [s for s in summaries if "(Pagado)" in s.corte]
     pending_cuts = [c for c in cut_rates if not c.pagado]
     if pending_cuts:
         pending_name = pending_cuts[-1].corte
         pending_summary = next(s for s in summaries if s.corte == pending_name)
+        last_cut_tx = max(
+            (tx.fecha for tx in transactions if tx.corte == pending_name),
+            default=None,
+        )
+        elapsed_days = compute_cut_elapsed_days(
+            pending_summary.fecha_inicio,
+            pending_summary.fecha_cierre,
+            last_tx_date=last_cut_tx,
+            reference_date=_current_date(),
+        )
         alert_eval = evaluate_threshold_alert(pending_summary, config.alert_threshold_usd)
-        _render_progress_and_alerts(console, alert_eval)
+        _render_progress_and_alerts(
+            console,
+            alert_eval,
+            elapsed_days=elapsed_days,
+            previous_paid_summary=paid_summaries[-1] if paid_summaries else None,
+        )
     else:
+        last_paid_note = ""
+        if (
+            paid_summaries
+            and paid_summaries[-1].fecha_inicio is not None
+            and paid_summaries[-1].fecha_cierre is not None
+        ):
+            last_p = paid_summaries[-1]
+            assert last_p.fecha_inicio is not None
+            assert last_p.fecha_cierre is not None
+            last_paid_note = (
+                f"\nÚltimo corte: {last_p.corte} "
+                f"({last_p.fecha_inicio.isoformat()} a {last_p.fecha_cierre.isoformat()})."
+            )
         console.print(
             Panel(
-                "Todos los cortes registrados se encuentran en estado (Pagado).",
+                f"Todos los cortes registrados se encuentran en estado (Pagado).{last_paid_note}",
                 title="Estado de Cortes",
                 border_style="green",
             )
@@ -1127,9 +1312,12 @@ def cmd_auditar(args: argparse.Namespace, config: AppConfig, console: Console) -
     )
 
     schema_label = (
-        "[green]Migrado (tasas dinámicas por corte + DAG acíclico)[/green]"
+        "[green]Migrado (fechas de corte + tasas dinámicas + DAG acíclico)[/green]"
         if report.schema_migrated
-        else "[yellow]Legado (50 % fijo previo a migración)[/yellow]"
+        else (
+            "[yellow]Requiere migración de esquema "
+            "(se actualizará en la próxima escritura)[/yellow]"
+        )
     )
     err_label = (
         "[bold green]0 errores[/bold green]"
@@ -1210,6 +1398,7 @@ def cmd_diario(args: argparse.Namespace, config: AppConfig, console: Console) ->
         return 1
 
     transactions, cut_rates = load_workbook_state(config.excel_path, config.default_commission_rate)
+    today = _current_date()
     try:
         filter_spec = resolve_date_filter(
             dia=args.dia,
@@ -1218,7 +1407,9 @@ def cmd_diario(args: argparse.Namespace, config: AppConfig, console: Console) ->
             desde=args.desde,
             hasta=args.hasta,
             todo=bool(args.todo),
+            include_empty_days=bool(args.incluir_vacios),
             cut_rates=cut_rates,
+            reference_date=today,
         )
     except ValueError as exc:
         console.print(f"[bold red]Filtro inválido:[/bold red] {exc}")
@@ -1227,7 +1418,7 @@ def cmd_diario(args: argparse.Namespace, config: AppConfig, console: Console) ->
         )
         return 2
 
-    report = build_worker_daily_report(transactions, filter_spec)
+    report = build_worker_daily_report(transactions, filter_spec, reference_date=today)
     render_daily_report(console, report)
 
     if report.rows:
@@ -1395,6 +1586,11 @@ def build_arg_parser(console: Console | None = None) -> _RichArgumentParser:
         help="Incluir todo el historial de base trabajador sin filtrar por corte.",
     )
     p_diario.add_argument(
+        "--incluir-vacios",
+        action="store_true",
+        help="Incluir días calendario sin actividad (0 pts) cuando se usan filtros explícitos.",
+    )
+    p_diario.add_argument(
         "--no-guardar",
         action="store_true",
         help="Mostrar reporte solo en pantalla sin generar archivo .txt.",
@@ -1407,6 +1603,15 @@ def build_arg_parser(console: Console | None = None) -> _RichArgumentParser:
         help="Liquida el corte pendiente, registra el pago real y habilita el siguiente corte.",
     )
     _configure_rich_parser(p_corte, console, "corte")
+    p_corte.add_argument(
+        "--fecha-cierre",
+        type=str,
+        default=None,
+        help=(
+            "Fecha de cierre manual en formato YYYY-MM-DD "
+            "(por defecto usa la última transacción del corte)."
+        ),
+    )
 
     p_auditar = subparsers.add_parser(
         "auditar",
@@ -1461,7 +1666,7 @@ def main(
         if args.command == "diario":
             return cmd_diario(args, config, active_console)
         if args.command == "corte":
-            return cmd_corte(config, active_console, prompter)
+            return cmd_corte(args, config, active_console, prompter)
         if args.command == "estado":
             return cmd_estado(config, active_console)
         if args.command == "auditar":

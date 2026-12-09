@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from collections.abc import Iterator
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
@@ -13,8 +14,13 @@ import pytest
 from rich.console import Console
 
 from branded_tracker.cli import main
-from branded_tracker.excel_repo import SHEET_TRANSACCIONES, TX_HEADERS, load_workbook_state
-from branded_tracker.models import TransactionStatus
+from branded_tracker.excel_repo import (
+    SHEET_TRANSACCIONES,
+    TX_HEADERS,
+    load_workbook_state,
+    save_workbook_state,
+)
+from branded_tracker.models import CutRateInfo, TransactionStatus
 
 
 def _write_test_config(tmp_path: Path, xlsx_path: Path, editor: str = "nano") -> Path:
@@ -41,7 +47,9 @@ def _make_prompt_feeder(answers: list[str]) -> Iterator[str]:
 def test_full_cli_lifecycle_migration_50_to_55_and_alerts(
     legacy_workbook_path: Path,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("branded_tracker.cli._current_date", lambda: date(2026, 12, 9))
     cfg_path = _write_test_config(tmp_path, legacy_workbook_path)
     console = Console(record=True, width=120)
 
@@ -52,6 +60,8 @@ def test_full_cli_lifecycle_migration_50_to_55_and_alerts(
     assert "Corte 2 (Pendiente)" in out_estado
     assert "50%" in out_estado
     assert "1,532 pts" in out_estado
+    assert "Inicio: 2026-11-28 | Cierre: En curso (12 días transcurridos)" in out_estado
+    assert "Corte 1 (Pagado) (2026-11-02 a 2026-11-28)" in out_estado
 
     # 2. Read-only auditar matching exact 1,532 theoretical balance
     rc_audit_pre = main(
@@ -69,7 +79,9 @@ def test_full_cli_lifecycle_migration_50_to_55_and_alerts(
     )
     assert rc_corte == 0
     out_corte = console.export_text()
+    assert "Inicio: 2026-11-28 | Cierre proyectado: 2026-12-04 (7 días)" in out_corte
     assert "Corte 3 (Pendiente)" in out_corte
+    assert "Inicio: 2026-12-04" in out_corte
     assert "55%" in out_corte
 
     # 4. Guard check: running 'branded corte' on empty Corte 3 (0 rows) aborts cleanly
@@ -359,3 +371,62 @@ def test_cli_cargar_gap_warning_shown_non_blocking_and_suppressed_with_anchor(
 def test_cli_help_executes_cleanly() -> None:
     console = Console(record=True, width=120)
     assert main(["--help"], console=console) == 0
+
+
+def test_cli_estado_empty_corte1_displays_clean_start_without_none(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("branded_tracker.cli._current_date", lambda: date(2026, 12, 9))
+    empty_xlsx = tmp_path / "Corte1_Vacio.xlsx"
+    save_workbook_state(
+        empty_xlsx,
+        tmp_path / ".backups",
+        [],
+        [CutRateInfo("Corte 1 (Pendiente)", 1, False, Decimal("0.55"), None, None)],
+    )
+    cfg_path = _write_test_config(tmp_path, empty_xlsx)
+    console = Console(record=True, width=120)
+    rc = main(["estado", "--config", str(cfg_path)], console=console)
+    assert rc == 0
+    out = console.export_text()
+    assert "Inicio: Sin registros aún | Cierre: En curso" in out
+    assert "None" not in out
+
+
+def test_cli_corte_fecha_cierre_validation_and_manual_override(
+    legacy_workbook_path: Path,
+    tmp_path: Path,
+) -> None:
+    cfg_path = _write_test_config(tmp_path, legacy_workbook_path)
+
+    # Invalid format returns exit code 2
+    console_bad_fmt = Console(record=True, width=120)
+    rc_bad_fmt = main(
+        ["corte", "--fecha-cierre", "2026/12/05", "--config", str(cfg_path)],
+        console=console_bad_fmt,
+    )
+    assert rc_bad_fmt == 2
+    assert "YYYY-MM-DD" in console_bad_fmt.export_text()
+
+    # Close date earlier than last transaction in cut returns exit code 2
+    console_early = Console(record=True, width=120)
+    rc_early = main(
+        ["corte", "--fecha-cierre", "2026-12-03", "--config", str(cfg_path)],
+        console=console_early,
+    )
+    assert rc_early == 2
+    assert "última transacción" in console_early.export_text()
+
+    # Valid manual close date overrides projected close and sets Corte 3 Fecha Inicio
+    console_ok = Console(record=True, width=120)
+    answers = _make_prompt_feeder(["", "s"])
+    rc_ok = main(
+        ["corte", "--fecha-cierre", "2026-12-05", "--config", str(cfg_path)],
+        console=console_ok,
+        prompt_fn=lambda _p: next(answers),
+    )
+    assert rc_ok == 0
+    out_ok = console_ok.export_text()
+    assert "Cierre proyectado: 2026-12-05 (8 días)" in out_ok
+    assert "Inicio: 2026-12-05 | Cierre: En curso" in out_ok
