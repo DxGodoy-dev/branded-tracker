@@ -60,7 +60,8 @@ _COMMAND_SPECS: dict[str, _CommandHelpSpec] = {
         name="cargar",
         summary=(
             "Carga y deduplica transacciones en 2 capas desde nano/$EDITOR, archivo o stdin, "
-            "con clasificación HITL de rechazos y alertas de meta."
+            "con clasificación automática de rechazos (con aviso), alerta de salto de días "
+            "y alertas de meta."
         ),
         usage="branded cargar [--file <RUTA>] [--saldo <PTS>] [--config <RUTA>] [-h]",
         main_flags_summary="--file <RUTA>, --saldo <PTS>",
@@ -290,6 +291,23 @@ def render_subcommand_help(console: Console, command: str) -> None:
     for flag in spec.flags:
         flags_table.add_row(flag.flag, flag.fmt, flag.default, flag.description)
     console.print(flags_table)
+
+    if spec.name == "cargar":
+        console.print(
+            Panel(
+                "• [bold]Protección de libro faltante/vacío:[/bold] Si el .xlsx configurado no "
+                "existe o tiene 0 transacciones, solicita confirmación explícita antes de abrir "
+                "el editor o leer entrada.\n"
+                "• [bold]Clasificación automática de rechazos:[/bold] Resuelve 1 a 1 "
+                "[bold]Rejected (Reversión)[/bold] vs [bold]Rejected (Sin crédito)[/bold] con "
+                "guarda anti doble-reversión y muestra un resumen antes de guardar.\n"
+                "• [bold]Aviso de salto de días (Gap Warning):[/bold] Alerta (sin bloquear) "
+                "cuando faltan días calendario entre la cola del Excel y el nuevo lote sin "
+                "ancla contigua.",
+                title="Guardas Operativas — branded cargar",
+                border_style="yellow",
+            )
+        )
 
     if spec.name == "diario":
         console.print(

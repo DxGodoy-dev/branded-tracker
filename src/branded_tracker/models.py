@@ -265,13 +265,26 @@ class DeduplicationResult:
 
 
 @dataclass(frozen=True, slots=True)
-class RejectionSuggestion:
-    """Assisted classification suggestion for a newly detected Rejected survey."""
+class RejectionResolution:
+    """Deterministic automatic classification outcome for a Rejected survey."""
 
     record: ParsedRecord
-    suggested_status: TransactionStatus
+    resolved_status: TransactionStatus
+    taken_on_date: date | None
     matched_row: StoredTransaction | ParsedRecord | None
+    match_source: str | None
     reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class DateGapWarning:
+    """Non-blocking calendar gap detected between Excel tail and a newly loaded batch."""
+
+    last_excel_date: date
+    first_new_date: date
+    missing_start: date
+    missing_end: date
+    missing_days: int
 
 
 @dataclass(frozen=True, slots=True)

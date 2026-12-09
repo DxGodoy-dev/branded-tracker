@@ -36,8 +36,10 @@ from branded_tracker.models import (
     Category,
     CutRateInfo,
     CutSummary,
+    DateGapWarning,
     DeduplicationResult,
     ParsedRecord,
+    RejectionResolution,
     StoredTransaction,
     TransactionStatus,
     load_app_config,
@@ -48,13 +50,14 @@ from branded_tracker.reports import render_daily_report, save_daily_report_txt
 from branded_tracker.rules import (
     build_daily_breakdowns,
     build_worker_daily_report,
+    classify_rejected_records,
     classify_transaction,
     compute_conciliation,
+    detect_date_gap,
     evaluate_threshold_alert,
     format_cut_label,
     resolve_cut_rate,
     resolve_date_filter,
-    suggest_rejection_status,
     summarize_cuts,
 )
 
@@ -450,60 +453,128 @@ def _resolve_ambiguous_records(
     return accepted
 
 
-def _resolve_rejected_records(
+def _confirm_empty_or_missing_workbook(
     console: Console,
     prompter: _InteractivePrompter,
-    candidates: Sequence[ParsedRecord],
-    existing: Sequence[StoredTransaction],
-) -> list[ParsedRecord]:
-    """Run assisted HITL classification for any REJECTED_PENDING records."""
-    resolved: list[ParsedRecord] = []
+    excel_path: Path,
+    *,
+    file_exists: bool,
+) -> bool:
+    """Warn and require explicit confirmation before loading into a missing or empty workbook."""
+    resolved_path = escape(str(excel_path.resolve()))
+    if not file_exists:
+        title = "ALERTA: Archivo Excel No Encontrado"
+        border_style = "bold red"
+        motivo = "Archivo no encontrado en la ruta configurada."
+    else:
+        title = "ALERTA: Libro Excel Sin Transacciones"
+        border_style = "bold yellow"
+        motivo = "Libro existente sin transacciones registradas (0 filas en 'Transacciones')."
 
-    for rec in candidates:
-        if rec.estado != TransactionStatus.REJECTED_PENDING:
-            resolved.append(rec)
-            continue
+    warning_body = (
+        f"[bold]Ruta absoluta buscada:[/bold] [cyan]{resolved_path}[/cyan]\n"
+        f"[bold]Motivo:[/bold] {motivo}\n\n"
+        "[bold red]Riesgo operativo:[/bold red] Continuar iniciará un historial nuevo desde "
+        "[bold]Corte 1 (Pendiente)[/bold] sin historial previo, lo que puede provocar descuadres "
+        "de saldo y deshabilita la detección de reversiones ([bold]Rejected (Reversión)[/bold]) "
+        "y la deduplicación contra registros anteriores.\n"
+        "[dim]Sugerencia: verifique 'excel_path' en config.json o el directorio de trabajo.[/dim]"
+    )
+    console.print(Panel(warning_body, title=title, border_style=border_style))
+    return prompter.ask_confirm(
+        "[bold yellow]¿Desea continuar e iniciar una carga desde cero en "
+        "Corte 1 (Pendiente)?[/bold yellow]",
+        default=False,
+    )
 
-        suggestion = suggest_rejection_status(rec, existing, resolved)
-        default_opt = (
-            "1" if suggestion.suggested_status == TransactionStatus.REJECTED_REVERSAL else "2"
+
+def _render_rejection_summary_panel(
+    console: Console,
+    resolutions: Sequence[RejectionResolution],
+) -> None:
+    """Render mandatory summary panel for automatically classified Rejected surveys."""
+    if not resolutions:
+        return
+
+    reversals = [
+        res for res in resolutions if res.resolved_status == TransactionStatus.REJECTED_REVERSAL
+    ]
+    no_credit = [
+        res for res in resolutions if res.resolved_status == TransactionStatus.REJECTED_NO_CREDIT
+    ]
+
+    lines: list[str] = []
+    if reversals:
+        total_rev_pts = sum(res.record.puntos or 0 for res in reversals)
+        lines.append(
+            f"[bold red]Desacreditadas automáticamente — Rejected (Reversión) "
+            f"({len(reversals)} | -{total_rev_pts:,} pts en base trabajador):[/bold red]"
         )
-        sug_label = suggestion.suggested_status.value
-
-        info_lines = [
-            (
-                f"Fecha rechazo: [bold]{rec.fecha.isoformat()}[/bold] | "
-                f"Puntos: [bold]{rec.puntos or 0} pts[/bold]"
-            ),
-            f"Detalles: {rec.detalles}",
-            f"Análisis historial: {suggestion.reason}",
-            f"Sugerencia automática: [bold cyan]{sug_label}[/bold cyan] (Opción {default_opt})",
-            "",
-            "  [1] Rejected (Reversión)   -> Descuenta puntos de la base del trabajador",
-            "  [2] Rejected (Sin crédito) -> Impacto 0 (nunca fue acreditada previamente)",
-        ]
-        console.print(
-            Panel(
-                "\n".join(info_lines),
-                title="Clasificación Asistida de Encuesta Rechazada (HITL)",
-                border_style="magenta",
+        for res in reversals:
+            taken_str = res.taken_on_date.isoformat() if res.taken_on_date is not None else "N/A"
+            pts = res.record.puntos or 0
+            origin = escape(res.match_source or "Historial previo")
+            lines.append(
+                f"  • Rechazo [bold]{res.record.fecha.isoformat()}[/bold] | "
+                f"Taken On [bold]{taken_str}[/bold] | "
+                f"[bold red]-{pts:,} pts[/bold red] | Origen: [cyan]{origin}[/cyan]"
             )
+
+    if no_credit:
+        if lines:
+            lines.append("")
+        lines.append(
+            f"[bold yellow]Ignoradas automáticamente — Rejected (Sin crédito) "
+            f"({len(no_credit)} | impacto 0 pts):[/bold yellow]"
+        )
+        for res in no_credit:
+            taken_str = res.taken_on_date.isoformat() if res.taken_on_date is not None else "N/A"
+            pts = res.record.puntos or 0
+            reason_safe = escape(res.reason)
+            lines.append(
+                f"  • Rechazo [bold]{res.record.fecha.isoformat()}[/bold] | "
+                f"Taken On [bold]{taken_str}[/bold] | "
+                f"{pts:,} pts (0 pts) | {reason_safe}"
+            )
+
+    console.print(
+        Panel(
+            "\n".join(lines),
+            title=f"Clasificación Automática de Encuestas Rechazadas ({len(resolutions)})",
+            border_style="bold magenta",
+        )
+    )
+
+
+def _render_date_gap_warning(console: Console, gap: DateGapWarning) -> None:
+    """Render non-blocking yellow advisory when calendar days are missing between loads."""
+    if gap.missing_days == 1:
+        missing_desc = (
+            f"[bold yellow]1 día calendario[/bold yellow] ({gap.missing_start.isoformat()})"
+        )
+    else:
+        missing_desc = (
+            f"[bold yellow]{gap.missing_days} días calendario[/bold yellow] "
+            f"(del [bold]{gap.missing_start.isoformat()}[/bold] "
+            f"al [bold]{gap.missing_end.isoformat()}[/bold])"
         )
 
-        selected = prompter.ask_choice(
-            "Seleccione clasificación",
-            {
-                "1": "Rejected (Reversión)",
-                "2": "Rejected (Sin crédito)",
-            },
-            default=default_opt,
+    body = (
+        f"• Última fecha registrada en Excel: [bold]{gap.last_excel_date.isoformat()}[/bold]\n"
+        f"• Primera fecha del lote nuevo:     [bold]{gap.first_new_date.isoformat()}[/bold]\n"
+        f"• Días omitidos sin registros:      {missing_desc}\n\n"
+        "No se detectó ancla contigua contra la cola del Excel; verifique si faltó copiar "
+        "una página intermedia en Branded Surveys.\n"
+        "[dim]Aviso informativo (no bloqueante): si el trabajador descansó esos días, "
+        "puede confirmar el guardado normalmente.[/dim]"
+    )
+    console.print(
+        Panel(
+            body,
+            title="Aviso: Posible Salto de Días Entre Cargas (Gap Warning)",
+            border_style="yellow",
         )
-        if selected == "1":
-            resolved.append(rec.with_status(TransactionStatus.REJECTED_REVERSAL))
-        else:
-            resolved.append(rec.with_status(TransactionStatus.REJECTED_NO_CREDIT))
-
-    return resolved
+    )
 
 
 def _find_or_open_pending_cut(
@@ -571,7 +642,19 @@ def cmd_cargar(
     stdin_text: str | None = None,
 ) -> int:
     """Execute 'branded cargar' workflow."""
+    file_exists = config.excel_path.exists()
     existing_txs, cut_rates = load_workbook_state(config.excel_path, config.default_commission_rate)
+    if (not file_exists or not existing_txs) and not _confirm_empty_or_missing_workbook(
+        console,
+        prompter,
+        config.excel_path,
+        file_exists=file_exists,
+    ):
+        console.print(
+            "[yellow]Carga abortada; no se abrió el editor ni se crearon "
+            "archivos ni respaldos.[/yellow]"
+        )
+        return 0
     _render_anchor_table(console, existing_txs)
 
     if args.file is not None:
@@ -621,7 +704,7 @@ def cmd_cargar(
         [*accepted_ambiguous, *dedup.new_records],
         key=lambda r: r.fecha,
     )
-    resolved_new = _resolve_rejected_records(console, prompter, merged_candidates, existing_txs)
+    resolved_new, rejection_resolutions = classify_rejected_records(merged_candidates, existing_txs)
 
     # HITL Summary Barrier
     summary_table = Table(title="Resumen de Deduplicación (Barrera HITL)", border_style="blue")
@@ -689,6 +772,13 @@ def cmd_cargar(
             monto,
         )
     console.print(preview_table)
+
+    if rejection_resolutions:
+        _render_rejection_summary_panel(console, rejection_resolutions)
+
+    date_gap = detect_date_gap(existing_txs, dedup, resolved_new)
+    if date_gap is not None:
+        _render_date_gap_warning(console, date_gap)
 
     confirmed = prompter.ask_confirm(
         f"[bold green]¿Confirmar escritura de {len(resolved_new)} filas en "

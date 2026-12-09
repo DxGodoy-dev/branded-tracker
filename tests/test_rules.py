@@ -7,12 +7,20 @@ from decimal import Decimal
 from pathlib import Path
 
 from branded_tracker.excel_repo import load_workbook_state
-from branded_tracker.models import CutRateInfo, CutSummary, ParsedRecord, TransactionStatus
+from branded_tracker.models import (
+    CutRateInfo,
+    CutSummary,
+    DeduplicationResult,
+    ParsedRecord,
+    StoredTransaction,
+    TransactionStatus,
+)
 from branded_tracker.rules import (
+    classify_rejected_records,
     compute_conciliation,
+    detect_date_gap,
     evaluate_threshold_alert,
     resolve_cut_rate,
-    suggest_rejection_status,
     summarize_cuts,
 )
 
@@ -49,7 +57,7 @@ def test_real_workbook_accounting_and_conciliation_exact_decimal(
     assert concil.bonos_motivacionales_usd == Decimal("2.05")
 
 
-def test_assisted_rejection_suggestion_reversal_vs_no_credit(
+def test_classify_rejected_records_1_to_1_and_anti_double_reversal(
     legacy_workbook_path: Path,
 ) -> None:
     txs, _ = load_workbook_state(legacy_workbook_path, Decimal("0.55"))
@@ -64,15 +72,6 @@ def test_assisted_rejection_suggestion_reversal_vs_no_credit(
         retiro_usd=None,
         taken_on_date=date(2026, 11, 26),
     )
-    sug_rev = suggest_rejection_status(rec_match, history_before_nov30, [])
-    assert sug_rev.suggested_status == TransactionStatus.REJECTED_REVERSAL
-    assert sug_rev.matched_row is not None
-
-    # Second 68-pt rejection for Nov 26 has no remaining unreversed credit
-    sug_already_used = suggest_rejection_status(rec_match, txs, [])
-    assert sug_already_used.suggested_status == TransactionStatus.REJECTED_NO_CREDIT
-
-    # Taken On Nov 3 for 69 pts never existed as Approved -> Sin crédito
     rec_no_credit = ParsedRecord(
         fecha=date(2026, 11, 16),
         estado=TransactionStatus.REJECTED_PENDING,
@@ -82,8 +81,192 @@ def test_assisted_rejection_suggestion_reversal_vs_no_credit(
         retiro_usd=None,
         taken_on_date=date(2026, 11, 3),
     )
-    sug_nc = suggest_rejection_status(rec_no_credit, history_before_nov30, [])
-    assert sug_nc.suggested_status == TransactionStatus.REJECTED_NO_CREDIT
+    resolved_first, resolutions_first = classify_rejected_records(
+        [rec_match, rec_no_credit], history_before_nov30
+    )
+    assert len(resolutions_first) == 2
+    assert resolved_first[0].estado == TransactionStatus.REJECTED_REVERSAL
+    assert resolutions_first[0].match_source is not None
+    assert "Excel fila" in resolutions_first[0].match_source
+    assert resolved_first[1].estado == TransactionStatus.REJECTED_NO_CREDIT
+    assert resolutions_first[1].match_source is None
+
+    # Anti-double-reversal guard against existing REJECTED_REVERSAL in .xlsx
+    resolved_already_used, res_used = classify_rejected_records([rec_match], txs)
+    assert resolved_already_used[0].estado == TransactionStatus.REJECTED_NO_CREDIT
+    assert "anti doble-reversión" in res_used[0].reason
+
+    # Anti-double-reversal guard intra-batch: 1 Approved + 2 identical Rejected in same batch
+    same_batch_approved = ParsedRecord(
+        fecha=date(2026, 12, 5),
+        estado=TransactionStatus.APPROVED,
+        tipo="Survey",
+        detalles="Survey Completion - Survey for you!",
+        puntos=120,
+        retiro_usd=None,
+    )
+    # Place Rejected BEFORE Approved on the same date to verify full-batch pooling
+    rej_1 = ParsedRecord(
+        fecha=date(2026, 12, 5),
+        estado=TransactionStatus.REJECTED_PENDING,
+        tipo="Survey",
+        detalles="Survey Completion - Survey for you! - Taken On Dec 5",
+        puntos=120,
+        retiro_usd=None,
+        taken_on_date=date(2026, 12, 5),
+    )
+    rej_2 = ParsedRecord(
+        fecha=date(2026, 12, 5),
+        estado=TransactionStatus.REJECTED_PENDING,
+        tipo="Survey",
+        detalles="Survey Completion - Survey for you! - Taken On Dec 5",
+        puntos=120,
+        retiro_usd=None,
+        taken_on_date=date(2026, 12, 5),
+    )
+    resolved_intra, res_intra = classify_rejected_records([rej_1, same_batch_approved, rej_2], [])
+    assert resolved_intra[0].estado == TransactionStatus.REJECTED_REVERSAL
+    assert resolved_intra[1].estado == TransactionStatus.APPROVED
+    assert resolved_intra[2].estado == TransactionStatus.REJECTED_NO_CREDIT
+    assert res_intra[0].match_source is not None
+    assert "Lote actual" in res_intra[0].match_source
+    assert "anti doble-reversión" in res_intra[1].reason
+
+
+def test_classify_rejected_records_partial_reversals_and_missing_metadata() -> None:
+    existing = [
+        StoredTransaction(
+            row_number=2,
+            fecha=date(2026, 12, 1),
+            estado=TransactionStatus.APPROVED,
+            tipo="Survey",
+            detalles="Survey Completion - Survey for you!",
+            puntos=80,
+            retiro_usd=None,
+            corte="Corte 3 (Pendiente)",
+        ),
+        StoredTransaction(
+            row_number=3,
+            fecha=date(2026, 12, 1),
+            estado=TransactionStatus.APPROVED,
+            tipo="Survey",
+            detalles="Survey Completion - Survey for you!",
+            puntos=80,
+            retiro_usd=None,
+            corte="Corte 3 (Pendiente)",
+        ),
+        StoredTransaction(
+            row_number=4,
+            fecha=date(2026, 12, 2),
+            estado=TransactionStatus.REJECTED_REVERSAL,
+            tipo="Survey",
+            detalles="Survey Completion - Survey for you! - Taken On Dec 1",
+            puntos=80,
+            retiro_usd=None,
+            corte="Corte 3 (Pendiente)",
+        ),
+    ]
+    r1 = ParsedRecord(
+        fecha=date(2026, 12, 3),
+        estado=TransactionStatus.REJECTED_PENDING,
+        tipo="Survey",
+        detalles="Survey Completion - Survey for you! - Taken On Dec 1",
+        puntos=80,
+        retiro_usd=None,
+        taken_on_date=date(2026, 12, 1),
+    )
+    r2 = ParsedRecord(
+        fecha=date(2026, 12, 3),
+        estado=TransactionStatus.REJECTED_PENDING,
+        tipo="Survey",
+        detalles="Survey Completion - Survey for you! - Taken On Dec 1",
+        puntos=80,
+        retiro_usd=None,
+        taken_on_date=date(2026, 12, 1),
+    )
+    r_missing = ParsedRecord(
+        fecha=date(2026, 12, 3),
+        estado=TransactionStatus.REJECTED_PENDING,
+        tipo="Survey",
+        detalles="Survey Completion - Unknown",
+        puntos=None,
+        retiro_usd=None,
+        taken_on_date=None,
+    )
+    resolved, resolutions = classify_rejected_records([r1, r2, r_missing], existing)
+    assert resolved[0].estado == TransactionStatus.REJECTED_REVERSAL
+    assert resolutions[0].match_source == "Excel fila 3 (Corte 3 (Pendiente))"
+    assert resolved[1].estado == TransactionStatus.REJECTED_NO_CREDIT
+    assert resolved[2].estado == TransactionStatus.REJECTED_NO_CREDIT
+
+
+def test_detect_date_gap_cases() -> None:
+    anchor_tx = StoredTransaction(
+        row_number=2,
+        fecha=date(2026, 12, 4),
+        estado=TransactionStatus.APPROVED,
+        tipo="Survey",
+        detalles="Survey Completion",
+        puntos=100,
+        retiro_usd=None,
+        corte="Corte 2 (Pendiente)",
+    )
+    rec_dec5 = ParsedRecord(
+        fecha=date(2026, 12, 5),
+        estado=TransactionStatus.APPROVED,
+        tipo="Survey",
+        detalles="Survey Completion",
+        puntos=50,
+        retiro_usd=None,
+    )
+    rec_dec6 = ParsedRecord(
+        fecha=date(2026, 12, 6),
+        estado=TransactionStatus.APPROVED,
+        tipo="Survey",
+        detalles="Survey Completion",
+        puntos=50,
+        retiro_usd=None,
+    )
+    rec_dec8 = ParsedRecord(
+        fecha=date(2026, 12, 8),
+        estado=TransactionStatus.APPROVED,
+        tipo="Survey",
+        detalles="Survey Completion",
+        puntos=50,
+        retiro_usd=None,
+    )
+
+    empty_dedup = DeduplicationResult((), (), (), (), (), "empty_excel")
+    assert detect_date_gap([], empty_dedup) is None
+
+    no_new_dedup = DeduplicationResult((), (), (), (), (), "tail_anchor")
+    assert detect_date_gap([anchor_tx], no_new_dedup) is None
+
+    consecutive_dedup = DeduplicationResult((rec_dec5,), (), (), (), (), "strictly_new")
+    assert detect_date_gap([anchor_tx], consecutive_dedup) is None
+
+    gap1_dedup = DeduplicationResult((rec_dec6,), (), (), (), (), "strictly_new")
+    gap1 = detect_date_gap([anchor_tx], gap1_dedup)
+    assert gap1 is not None
+    assert gap1.last_excel_date == date(2026, 12, 4)
+    assert gap1.first_new_date == date(2026, 12, 6)
+    assert gap1.missing_start == date(2026, 12, 5)
+    assert gap1.missing_end == date(2026, 12, 5)
+    assert gap1.missing_days == 1
+
+    gap3_dedup = DeduplicationResult((rec_dec8,), (), (), (), (), "strictly_new")
+    gap3 = detect_date_gap([anchor_tx], gap3_dedup)
+    assert gap3 is not None
+    assert gap3.missing_start == date(2026, 12, 5)
+    assert gap3.missing_end == date(2026, 12, 7)
+    assert gap3.missing_days == 3
+
+    # Suppressed when contiguous anchor matched
+    anchored_dedup = DeduplicationResult((rec_dec8,), (), (), (), (anchor_tx,), "tail_anchor")
+    assert detect_date_gap([anchor_tx], anchored_dedup) is None
+
+    # Suppressed when merged resolved_new includes accepted ambiguous record bridging Dec 5
+    assert detect_date_gap([anchor_tx], gap1_dedup, [rec_dec5, rec_dec6]) is None
 
 
 def test_historical_rate_protection_50_to_55() -> None:

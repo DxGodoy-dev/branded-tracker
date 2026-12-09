@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import calendar
 import re
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Sequence
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -22,8 +22,10 @@ from branded_tracker.models import (
     DailyBreakdown,
     DateFilterMode,
     DateFilterSpec,
+    DateGapWarning,
+    DeduplicationResult,
     ParsedRecord,
-    RejectionSuggestion,
+    RejectionResolution,
     StoredTransaction,
     TransactionStatus,
     WorkerDailyReport,
@@ -130,82 +132,157 @@ def _extract_taken_on_from_details(detalles: str, tx_date: date) -> date | None:
         return None
 
 
-def suggest_rejection_status(
-    record: ParsedRecord,
+def classify_rejected_records(
+    candidates: Sequence[ParsedRecord],
     existing: Sequence[StoredTransaction],
-    batch_approved: Sequence[ParsedRecord],
-) -> RejectionSuggestion:
-    """Search historical and batch Approved Surveys on Taken On date to classify a rejection."""
-    taken_date = record.taken_on_date or _extract_taken_on_from_details(
-        record.detalles, record.fecha
-    )
-    if taken_date is None or record.puntos is None:
-        return RejectionSuggestion(
-            record=record,
-            suggested_status=TransactionStatus.REJECTED_NO_CREDIT,
-            matched_row=None,
-            reason=(
-                "No se identificó fecha 'Taken On' o puntos válidos "
-                "para asociar una encuesta previa."
-            ),
-        )
-
-    target_pts = record.puntos
-    matched_candidates: list[StoredTransaction | ParsedRecord] = []
+) -> tuple[list[ParsedRecord], list[RejectionResolution]]:
+    """Automatically classify REJECTED_PENDING records 1-to-1 with anti-double-reversal guard."""
+    pool: dict[tuple[date, int], deque[StoredTransaction | ParsedRecord]] = {}
+    total_approved: Counter[tuple[date, int]] = Counter()
 
     for tx in existing:
         if (
             tx.estado == TransactionStatus.APPROVED
-            and tx.tipo == "Survey"
-            and tx.fecha == taken_date
-            and tx.puntos == target_pts
+            and tx.tipo.strip() == "Survey"
+            and tx.puntos is not None
         ):
-            matched_candidates.append(tx)
+            key = (tx.fecha, tx.puntos)
+            pool.setdefault(key, deque()).append(tx)
+            total_approved[key] += 1
 
-    for rec in batch_approved:
+    for rec in candidates:
         if (
             rec.estado == TransactionStatus.APPROVED
-            and rec.tipo == "Survey"
-            and rec.fecha == taken_date
-            and rec.puntos == target_pts
+            and rec.tipo.strip() == "Survey"
+            and rec.puntos is not None
         ):
-            matched_candidates.append(rec)
+            key = (rec.fecha, rec.puntos)
+            pool.setdefault(key, deque()).append(rec)
+            total_approved[key] += 1
 
-    prior_reversals = 0
     for tx in existing:
-        if tx.estado == TransactionStatus.REJECTED_REVERSAL and tx.puntos == target_pts:
+        if tx.estado == TransactionStatus.REJECTED_REVERSAL and tx.puntos is not None:
             prev_taken = _extract_taken_on_from_details(tx.detalles, tx.fecha)
-            if prev_taken == taken_date:
-                prior_reversals += 1
+            if prev_taken is not None:
+                bucket = pool.get((prev_taken, tx.puntos))
+                if bucket:
+                    bucket.popleft()
 
-    for rec in batch_approved:
-        if rec.estado == TransactionStatus.REJECTED_REVERSAL and rec.puntos == target_pts:
+    for rec in candidates:
+        if rec.estado == TransactionStatus.REJECTED_REVERSAL and rec.puntos is not None:
             prev_taken = rec.taken_on_date or _extract_taken_on_from_details(
                 rec.detalles, rec.fecha
             )
-            if prev_taken == taken_date:
-                prior_reversals += 1
+            if prev_taken is not None:
+                bucket = pool.get((prev_taken, rec.puntos))
+                if bucket:
+                    bucket.popleft()
 
-    if len(matched_candidates) > prior_reversals:
-        matched_item = matched_candidates[prior_reversals]
-        return RejectionSuggestion(
-            record=record,
-            suggested_status=TransactionStatus.REJECTED_REVERSAL,
-            matched_row=matched_item,
-            reason=(
-                f"Se halló Survey Approved de {target_pts} pts el {taken_date.isoformat()} "
-                "acreditada previamente (corresponde descontar puntos)."
-            ),
+    resolved_records: list[ParsedRecord] = []
+    resolutions: list[RejectionResolution] = []
+
+    for rec in candidates:
+        if rec.estado != TransactionStatus.REJECTED_PENDING:
+            resolved_records.append(rec)
+            continue
+
+        taken_date = rec.taken_on_date or _extract_taken_on_from_details(rec.detalles, rec.fecha)
+        if taken_date is None or rec.puntos is None:
+            updated = rec.with_status(TransactionStatus.REJECTED_NO_CREDIT)
+            resolved_records.append(updated)
+            resolutions.append(
+                RejectionResolution(
+                    record=updated,
+                    resolved_status=TransactionStatus.REJECTED_NO_CREDIT,
+                    taken_on_date=taken_date,
+                    matched_row=None,
+                    match_source=None,
+                    reason=(
+                        "No se identificó fecha 'Taken On' o puntos válidos "
+                        "para asociar una encuesta previa."
+                    ),
+                )
+            )
+            continue
+
+        key = (taken_date, rec.puntos)
+        bucket = pool.get(key)
+        if bucket:
+            matched_item = bucket.popleft()
+            if isinstance(matched_item, StoredTransaction):
+                match_source = f"Excel fila {matched_item.row_number} ({matched_item.corte})"
+            else:
+                match_source = f"Lote actual (Survey Approved del {matched_item.fecha.isoformat()})"
+            updated = rec.with_status(TransactionStatus.REJECTED_REVERSAL)
+            resolved_records.append(updated)
+            resolutions.append(
+                RejectionResolution(
+                    record=updated,
+                    resolved_status=TransactionStatus.REJECTED_REVERSAL,
+                    taken_on_date=taken_date,
+                    matched_row=matched_item,
+                    match_source=match_source,
+                    reason=(
+                        f"Survey Approved de {rec.puntos} pts el {taken_date.isoformat()} "
+                        f"acreditada en {match_source} (descuento automático aplicado)."
+                    ),
+                )
+            )
+            continue
+
+        updated = rec.with_status(TransactionStatus.REJECTED_NO_CREDIT)
+        if total_approved[key] > 0:
+            reason = (
+                f"Las encuestas Approved coincidentes de {rec.puntos} pts del "
+                f"{taken_date.isoformat()} ya fueron revertidas previamente "
+                "(guarda anti doble-reversión)."
+            )
+        else:
+            reason = (
+                f"Sin crédito previo disponible (no existe Survey Approved de "
+                f"{rec.puntos} pts el {taken_date.isoformat()})."
+            )
+        resolved_records.append(updated)
+        resolutions.append(
+            RejectionResolution(
+                record=updated,
+                resolved_status=TransactionStatus.REJECTED_NO_CREDIT,
+                taken_on_date=taken_date,
+                matched_row=None,
+                match_source=None,
+                reason=reason,
+            )
         )
 
-    return RejectionSuggestion(
-        record=record,
-        suggested_status=TransactionStatus.REJECTED_NO_CREDIT,
-        matched_row=None,
-        reason=(
-            f"No existe Survey Approved disponible de {target_pts} pts el "
-            f"{taken_date.isoformat()} (rechazo inmediato sin crédito previo)."
-        ),
+    return resolved_records, resolutions
+
+
+def detect_date_gap(
+    existing: Sequence[StoredTransaction],
+    dedup_result: DeduplicationResult,
+    new_records: Sequence[ParsedRecord] | None = None,
+) -> DateGapWarning | None:
+    """Detect missing calendar days (> 1 day jump) when no contiguous tail anchor matched."""
+    if not existing:
+        return None
+    effective_new = dedup_result.new_records if new_records is None else new_records
+    if not effective_new:
+        return None
+    if dedup_result.anchor_matched:
+        return None
+
+    last_excel_date = max(tx.fecha for tx in existing)
+    first_new_date = min(rec.fecha for rec in effective_new)
+    delta_days = (first_new_date - last_excel_date).days
+    if delta_days <= 1:
+        return None
+
+    return DateGapWarning(
+        last_excel_date=last_excel_date,
+        first_new_date=first_new_date,
+        missing_start=last_excel_date + timedelta(days=1),
+        missing_end=first_new_date - timedelta(days=1),
+        missing_days=delta_days - 1,
     )
 
 

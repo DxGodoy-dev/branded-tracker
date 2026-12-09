@@ -64,7 +64,7 @@ uv run branded cargar
 # Opcional: desde archivo y verificando saldo actual en puntos de la plataforma
 uv run branded cargar --file lote.txt --saldo 1532
 ```
-Incluye detección asistida de rechazos (`Rejected (Reversión)` vs `Rejected (Sin crédito)`), prompts interactivos con opciones explícitas y validación tolerante (`[s/N, Enter=No]`), conciliación opcional post-carga, tabla resumen HITL antes de guardar y alerta automática al alcanzar `10,000 pts ($100.00 USD)`.
+Incluye **alerta bloqueante** si el `.xlsx` configurado no existe o tiene `0` transacciones antes de abrir el editor/leer entrada, **clasificación automática 1 a 1 de rechazos** (`Rejected (Reversión)` vs `Rejected (Sin crédito)`) con guarda anti doble-reversión y panel resumen obligatorio antes de guardar, **aviso no bloqueante de salto de días** (`Gap Warning`) cuando faltan fechas calendario sin ancla contigua, prompts interactivos con validación tolerante (`[s/N, Enter=No]`), conciliación opcional post-carga, tabla resumen HITL antes de guardar y alerta automática al alcanzar `10,000 pts ($100.00 USD)`.
 
 ### 3. Reporte diario operativo del trabajador (`branded diario`)
 ```bash

@@ -5,12 +5,16 @@ from __future__ import annotations
 import json
 import sys
 from collections.abc import Iterator
+from decimal import Decimal
 from pathlib import Path
 
+import openpyxl
 import pytest
 from rich.console import Console
 
 from branded_tracker.cli import main
+from branded_tracker.excel_repo import SHEET_TRANSACCIONES, TX_HEADERS, load_workbook_state
+from branded_tracker.models import TransactionStatus
 
 
 def _write_test_config(tmp_path: Path, xlsx_path: Path, editor: str = "nano") -> Path:
@@ -129,7 +133,7 @@ def test_full_cli_lifecycle_migration_50_to_55_and_alerts(
     assert "Elite Survey Bonus" not in report_txt
 
 
-def test_cli_cargar_homogeneous_tail_and_assisted_rejection_hitl(
+def test_cli_cargar_homogeneous_tail_and_auto_rejection_panel(
     legacy_workbook_path: Path,
     tmp_path: Path,
 ) -> None:
@@ -142,8 +146,8 @@ def test_cli_cargar_homogeneous_tail_and_assisted_rejection_hitl(
         "Gift\tSurvey not a match\t2 Points\tDec 4\n"
         "Gift\tSurvey not a match\t2 Points\tDec 4\n"
     )
-    # "1" = include ambiguous Gift, "" = accept suggestion, "s" = save, "" = omit saldo
-    answers = _make_prompt_feeder(["1", "", "s", ""])
+    # "1" = include ambiguous Gift, "s" = save (NO prompt for Rejected!), "" = omit saldo
+    answers = _make_prompt_feeder(["1", "s", ""])
     rc = main(
         ["cargar", "--config", str(cfg_path)],
         console=console,
@@ -153,14 +157,16 @@ def test_cli_cargar_homogeneous_tail_and_assisted_rejection_hitl(
     assert rc == 0
     output = console.export_text()
     assert "homogeneous_anchor" in output
+    assert "Clasificación Automática de Encuestas Rechazadas" in output
     assert "Rejected (Reversión)" in output
+    assert "Seleccione clasificación" not in output
 
 
 def test_cli_cargar_via_editor_env_variable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify $EDITOR invocation over an empty temp file initializes a fresh workbook."""
+    """Verify $EDITOR invocation over an empty temp file after confirming BUG-01."""
     fake_editor = tmp_path / "fake_editor.py"
     fake_editor.write_text(
         "import pathlib, sys\n"
@@ -177,7 +183,8 @@ def test_cli_cargar_via_editor_env_variable(
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
 
     console = Console(record=True, width=120)
-    answers = _make_prompt_feeder(["s", ""])
+    # "s" = confirm missing workbook initialization, "s" = confirm save, "" = omit saldo
+    answers = _make_prompt_feeder(["s", "s", ""])
     rc = main(
         ["cargar", "--config", str(cfg_path)],
         console=console,
@@ -185,6 +192,168 @@ def test_cli_cargar_via_editor_env_variable(
     )
     assert rc == 0
     assert xlsx_fresh.exists()
+    assert "Archivo Excel No Encontrado" in console.export_text()
+
+
+def test_cli_cargar_auto_rejection_panel_reversal_and_no_credit_without_prompts(
+    legacy_workbook_path: Path,
+    tmp_path: Path,
+) -> None:
+    cfg_path = _write_test_config(tmp_path, legacy_workbook_path)
+    console = Console(record=True, width=120)
+
+    raw_batch = (
+        "Rejected\tSurvey\tSurvey Completion - Survey for you!\n"
+        "Taken On Dec 4\t105 Points\tDec 5\n"
+        "Rejected\tSurvey\tSurvey Completion - Survey for you!\n"
+        "Taken On Dec 4\t105 Points\tDec 5\n"
+        "Rejected\tSurvey\tSurvey Completion - Survey for you!\n"
+        "Taken On Dec 3\t77 Points\tDec 5\n"
+    )
+    # Only 2 prompts total: confirm write ("s") and omit saldo ("")
+    answers = _make_prompt_feeder(["s", ""])
+    rc = main(
+        ["cargar", "--config", str(cfg_path)],
+        console=console,
+        prompt_fn=lambda _p: next(answers),
+        stdin_text=raw_batch,
+    )
+    assert rc == 0
+    out = console.export_text()
+    assert "Desacreditadas automáticamente" in out
+    assert "Ignoradas automáticamente" in out
+    assert "Excel fila" in out
+    assert "anti doble-reversión" in out
+    assert "Seleccione clasificación" not in out
+
+    txs, _ = load_workbook_state(legacy_workbook_path, Decimal("0.55"))
+    dec5_txs = [tx for tx in txs if tx.fecha.isoformat() == "2026-12-05"]
+    assert [(tx.puntos, tx.estado) for tx in dec5_txs] == [
+        (77, TransactionStatus.REJECTED_NO_CREDIT),
+        (105, TransactionStatus.REJECTED_REVERSAL),
+        (105, TransactionStatus.REJECTED_NO_CREDIT),
+    ]
+
+
+def test_cli_cargar_missing_excel_aborts_before_editor_on_default_no(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marker_file = tmp_path / "editor_was_invoked.txt"
+    trap_editor = tmp_path / "trap_editor.py"
+    trap_editor.write_text(
+        "import pathlib, sys\n"
+        f"pathlib.Path({str(marker_file)!r}).write_text('called')\n"
+        "sys.exit(99)\n",
+        encoding="utf-8",
+    )
+    xlsx_missing = tmp_path / "No_Existe.xlsx"
+    cfg_path = _write_test_config(tmp_path, xlsx_missing)
+    monkeypatch.setenv("EDITOR", f'"{sys.executable}" "{trap_editor}"')
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+
+    console = Console(record=True, width=120)
+    answers = _make_prompt_feeder([""])  # Enter = No (default)
+    rc = main(
+        ["cargar", "--config", str(cfg_path)],
+        console=console,
+        prompt_fn=lambda _p: next(answers),
+    )
+    assert rc == 0
+    out = console.export_text()
+    assert "Archivo Excel No Encontrado" in out
+    assert str(xlsx_missing.resolve()) in out
+    assert not marker_file.exists()
+    assert not xlsx_missing.exists()
+    assert not (tmp_path / ".backups").exists()
+
+
+def test_cli_cargar_empty_excel_zero_rows_aborts_and_allows_confirmed_load(
+    tmp_path: Path,
+) -> None:
+    empty_xlsx = tmp_path / "Libro_Vacio.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = SHEET_TRANSACCIONES
+    ws.append(list(TX_HEADERS))
+    wb.save(empty_xlsx)
+    wb.close()
+
+    cfg_path = _write_test_config(tmp_path, empty_xlsx)
+    batch_file = tmp_path / "batch.txt"
+    batch_file.write_text(
+        "Survey\tSurvey Completion - Survey for you!\t150 Points\t2026-12-05\n",
+        encoding="utf-8",
+    )
+
+    # First run: answer "n" -> abort cleanly with 0 backups and 0 transactions
+    console_abort = Console(record=True, width=120)
+    ans_abort = _make_prompt_feeder(["n"])
+    rc_abort = main(
+        ["cargar", "--file", str(batch_file), "--config", str(cfg_path)],
+        console=console_abort,
+        prompt_fn=lambda _p: next(ans_abort),
+    )
+    assert rc_abort == 0
+    assert "Libro Excel Sin Transacciones" in console_abort.export_text()
+    assert not (tmp_path / ".backups").exists()
+    txs_after_abort, _ = load_workbook_state(empty_xlsx, Decimal("0.55"))
+    assert txs_after_abort == []
+
+    # Second run: answer "s" to confirm empty load, then "s" to save, "" omit saldo
+    console_ok = Console(record=True, width=120)
+    ans_ok = _make_prompt_feeder(["s", "s", ""])
+    rc_ok = main(
+        ["cargar", "--file", str(batch_file), "--config", str(cfg_path)],
+        console=console_ok,
+        prompt_fn=lambda _p: next(ans_ok),
+    )
+    assert rc_ok == 0
+    txs_after_ok, _ = load_workbook_state(empty_xlsx, Decimal("0.55"))
+    assert len(txs_after_ok) == 1
+
+
+def test_cli_cargar_gap_warning_shown_non_blocking_and_suppressed_with_anchor(
+    legacy_workbook_path: Path,
+    tmp_path: Path,
+) -> None:
+    cfg_path = _write_test_config(tmp_path, legacy_workbook_path)
+
+    # Case A: legacy_workbook_path ends 2026-12-04; batch starts 2026-12-06 -> 1-day gap warning
+    console_gap = Console(record=True, width=120)
+    ans_gap = _make_prompt_feeder(["s", ""])  # Non-blocking: no extra prompt!
+    rc_gap = main(
+        ["cargar", "--config", str(cfg_path)],
+        console=console_gap,
+        prompt_fn=lambda _p: next(ans_gap),
+        stdin_text="Survey\tSurvey Completion - Survey for you!\t120 Points\t2026-12-06\n",
+    )
+    assert rc_gap == 0
+    out_gap = console_gap.export_text()
+    assert "Gap Warning" in out_gap
+    assert "1 día calendario" in out_gap
+    assert "2026-12-05" in out_gap
+    assert "Se guardaron 1 transacciones" in out_gap
+
+    # Case B: batch overlaps diverse anchor on Dec 4 + Dec 6, then jumps to Dec 9 -> suppressed!
+    raw_anchored = (
+        "Survey\tSurvey Completion - Survey for you!\t200 Points\t2026-12-09\n"
+        "Survey\tSurvey Completion - Survey for you!\t120 Points\t2026-12-06\n"
+        "Gift\tSurvey not a match\t2 Points\t2026-12-04\n"
+    )
+    console_no_gap = Console(record=True, width=120)
+    ans_no_gap = _make_prompt_feeder(["s", ""])
+    rc_no_gap = main(
+        ["cargar", "--config", str(cfg_path)],
+        console=console_no_gap,
+        prompt_fn=lambda _p: next(ans_no_gap),
+        stdin_text=raw_anchored,
+    )
+    assert rc_no_gap == 0
+    out_no_gap = console_no_gap.export_text()
+    assert "Gap Warning" not in out_no_gap
+    assert "Se guardaron 1 transacciones" in out_no_gap
 
 
 def test_cli_help_executes_cleanly() -> None:
