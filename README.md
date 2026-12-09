@@ -15,7 +15,7 @@ CLI en Python (gestionada con `uv`) para automatizar el registro contable, dedup
   - Conserva la tasa del **50 %** en `Corte 1` y `Corte 2`, aplicando **55 %** (configurable en `config.json`) a partir del `Corte 3` en adelante.
   - Registra `Fecha Inicio` y `Fecha Cierre` (`"En curso"` en cortes pendientes) como valores limpios en `Resumen de Cortes y Pagos` (18 columnas, cero `MINIFS`/`MAXIFS` ni `_xlfn.`), propagando automáticamente la `Fecha Cierre` de `Corte N` como `Fecha Inicio` de `Corte N+1`.
   - Fórmulas estándar (`IF`, `OR`, `IFERROR`, `SUMIFS`, `COUNTIFS`, `INDEX`, `MATCH`) con rango `INDEX/MATCH` estrictamente acotado a los cortes reales (`$2:${t-1}`) y `Resumen!M` desacoplado (`=(K{r}/100)*L{r}`) para cero referencias circulares.
-- **Persistencia segura:** Respaldo automático con timestamp en `.backups/` y escritura atómica POSIX en el mismo directorio del `.xlsx` (`os.replace` sin errores `EXDEV` en contenedores Linux/Crostini).
+- **Persistencia segura y copia automática a Google Drive:** Respaldo automático con timestamp en `.backups/`, escritura atómica POSIX en el mismo directorio del `.xlsx` (`os.replace` sin errores `EXDEV` en contenedores Linux/Crostini) y copia sincronizada opcional (`sync_copy_path`) hacia `/mnt/chromeos/GoogleDrive/...` con degradación no bloqueante.
 
 ---
 
@@ -39,11 +39,14 @@ Por defecto se lee `config.json` en el directorio de trabajo (o mediante `--conf
   "reports_dir": "reports",
   "default_commission_rate": "0.55",
   "alert_threshold_usd": "100.00",
-  "default_editor": "nano"
+  "default_editor": "nano",
+  "sync_copy_path": null
 }
 ```
 
 > Se respeta la variable de entorno `$VISUAL` / `$EDITOR` si está definida; en caso contrario se utiliza `default_editor` (`nano`). `reports_dir` es opcional (por defecto `reports/`).
+>
+> **Sincronización opcional con Google Drive (`sync_copy_path`):** En Chromebook (Crostini), tras compartir una carpeta de Google Drive con Linux, puede indicar una carpeta (ej. `"/mnt/chromeos/GoogleDrive/MyDrive/Branded"`) o un archivo destino `.xlsx`. Tras cada guardado exitoso de `branded cargar` o `branded corte`, se actualizará automáticamente una copia en esa ruta sin crear carpetas falsas si Drive no está montado (aviso amarillo no bloqueante; el `.xlsx` local y su respaldo siempre prevalecen). Use `null` o `""` para deshabilitarlo.
 
 ---
 
@@ -74,7 +77,10 @@ uv run branded diario
 
 # Filtros disponibles (mutuamente excluyentes)
 uv run branded diario --dia ayer
-uv run branded diario --semana actual
+uv run branded diario --semana              # Menú interactivo numerado de semanas ISO
+uv run branded diario --semana 0            # Semana ISO actual (equivale a --semana actual)
+uv run branded diario --semana -1           # Semana ISO pasada (o --semana=-1, -2, ...)
+uv run branded diario --semana 2026-12-03   # Semana ISO que contiene esa fecha
 uv run branded diario --semana 2026-W49 --incluir-vacios
 uv run branded diario --mes 2026-12 --no-guardar
 uv run branded diario --desde 2026-11-26 --hasta 2026-12-04

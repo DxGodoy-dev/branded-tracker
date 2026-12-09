@@ -28,6 +28,7 @@ from branded_tracker.excel_repo import (
     audit_workbook,
     close_pending_cut,
     load_workbook_state,
+    sync_workbook_copy,
 )
 from branded_tracker.models import (
     POINTS_PER_USD,
@@ -43,6 +44,7 @@ from branded_tracker.models import (
     RejectionResolution,
     StoredTransaction,
     TransactionStatus,
+    WeekOption,
     load_app_config,
     parse_decimal_strict,
 )
@@ -59,13 +61,16 @@ from branded_tracker.rules import (
     detect_date_gap,
     evaluate_threshold_alert,
     format_cut_label,
+    list_available_weeks,
     resolve_cut_rate,
     resolve_date_filter,
     summarize_cuts,
+    validate_exclusive_date_filters,
 )
 
 PromptFunc = Callable[[str], str]
 _STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_INTERACTIVE_WEEK_SENTINEL = "__INTERACTIVE__"
 
 
 def _current_date() -> date:
@@ -160,6 +165,17 @@ class _InteractivePrompter:
                 f"o presione Enter para {default_word}.[/red]"
             )
 
+    @staticmethod
+    def _format_choice_keys(keys: Sequence[str]) -> tuple[str, str]:
+        numeric_keys = [k for k in keys if k.isdigit()]
+        non_numeric_keys = [k for k in keys if not k.isdigit()]
+        if len(numeric_keys) > 5 and numeric_keys == [
+            str(i) for i in range(1, len(numeric_keys) + 1)
+        ]:
+            compact = [f"1..{len(numeric_keys)}", *non_numeric_keys]
+            return "/".join(compact), ", ".join(compact)
+        return "/".join(keys), ", ".join(keys)
+
     def ask_choice(
         self,
         question: str,
@@ -170,8 +186,7 @@ class _InteractivePrompter:
         """Prompt for one of valid_choices, displaying options and default on Enter."""
         normalized = {k.lower(): v for k, v in valid_choices.items()}
         default_key = default.lower()
-        keys_joined = "/".join(valid_choices.keys())
-        opts_list = ", ".join(valid_choices.keys())
+        keys_joined, opts_list = self._format_choice_keys(list(valid_choices.keys()))
         default_desc = normalized.get(default_key, default_key)
         hint = escape(f"[{keys_joined}, Enter={default_key} ({default_desc})]")
         prompt_label = f"{question} {hint}: "
@@ -890,6 +905,7 @@ def cmd_cargar(
         f"[bold green]Se guardaron {len(txs_to_append)} transacciones en "
         f"{config.excel_path.name} ({pending_cut.corte}).[/bold green]"
     )
+    _run_and_render_sync_copy(config, console)
 
     final_txs, final_cuts = load_workbook_state(config.excel_path, config.default_commission_rate)
     summaries = summarize_cuts(final_txs, final_cuts)
@@ -1208,7 +1224,37 @@ def cmd_corte(
             border_style="bold green",
         )
     )
+    _run_and_render_sync_copy(config, console)
     return 0
+
+
+def _run_and_render_sync_copy(config: AppConfig, console: Console) -> None:
+    """Execute optional sync_copy_path copy and render non-blocking status."""
+    result = sync_workbook_copy(config.excel_path, config.sync_copy_path)
+    if result is None:
+        return
+    if result.synced and result.destination is not None:
+        dest_safe = escape(str(result.destination))
+        console.print(f"[cyan]Copia sincronizada en:[/cyan] [bold]{dest_safe}[/bold]")
+        return
+
+    local_safe = escape(str(config.excel_path))
+    reason_safe = escape(result.warning or "Error desconocido durante la sincronización.")
+    console.print(
+        Panel(
+            f"El libro local ([bold]{local_safe}[/bold]) y su respaldo se guardaron "
+            "correctamente, pero falló la copia automática de sincronización.\n\n"
+            f"[bold yellow]Motivo:[/bold yellow] {reason_safe}",
+            title="Aviso: Fallo en Copia de Sincronización (No Bloqueante)",
+            border_style="yellow",
+        )
+    )
+
+
+def _render_sync_status_line(config: AppConfig, console: Console) -> None:
+    """Display discreet sync destination in 'branded estado' when configured."""
+    if config.sync_copy_path is not None:
+        console.print(f"[dim]Sync Drive: {escape(str(config.sync_copy_path))}[/dim]")
 
 
 def cmd_estado(config: AppConfig, console: Console) -> int:
@@ -1222,6 +1268,7 @@ def cmd_estado(config: AppConfig, console: Console) -> int:
                 border_style="yellow",
             )
         )
+        _render_sync_status_line(config, console)
         return 0
 
     transactions, cut_rates = load_workbook_state(config.excel_path, config.default_commission_rate)
@@ -1295,6 +1342,7 @@ def cmd_estado(config: AppConfig, console: Console) -> int:
         )
     )
     _render_anchor_table(console, transactions)
+    _render_sync_status_line(config, console)
     return 0
 
 
@@ -1384,7 +1432,51 @@ def cmd_auditar(args: argparse.Namespace, config: AppConfig, console: Console) -
     return 0
 
 
-def cmd_diario(args: argparse.Namespace, config: AppConfig, console: Console) -> int:
+def _select_week_interactively(
+    console: Console,
+    prompter: _InteractivePrompter,
+    week_options: Sequence[WeekOption],
+) -> str | None:
+    """Display available ISO weeks in Rich and return selected YYYY-Www or None on cancel."""
+    table = Table(
+        title="Semanas ISO Disponibles (Lunes a Domingo)",
+        border_style="cyan",
+    )
+    table.add_column("#", justify="right", style="bold cyan")
+    table.add_column("Semana", style="bold")
+    table.add_column("Referencia", style="magenta")
+    table.add_column("Rango (Lun-Dom)")
+    table.add_column("Días act.", justify="right")
+    table.add_column("Base Trab.", justify="right", style="bold")
+    table.add_column("Equiv. USD", justify="right", style="bold green")
+
+    for opt in week_options:
+        table.add_row(
+            str(opt.index),
+            opt.week_code,
+            opt.relative_label,
+            opt.range_label,
+            str(opt.active_days),
+            f"{opt.base_trabajador_pts:,} pts",
+            _format_usd(opt.equivalente_usd),
+        )
+    console.print(table)
+
+    valid_choices = {str(opt.index): opt.week_code for opt in week_options}
+    valid_choices["c"] = "Cancelar"
+    choice = prompter.ask_choice("Seleccione una semana", valid_choices, default="1")
+    if choice == "c":
+        console.print("[yellow]Selección de semana cancelada.[/yellow]")
+        return None
+    return valid_choices[choice]
+
+
+def cmd_diario(
+    args: argparse.Namespace,
+    config: AppConfig,
+    console: Console,
+    prompter: _InteractivePrompter | None = None,
+) -> int:
     """Execute read-only 'branded diario' operational daily worker report."""
     if not config.excel_path.exists():
         console.print(
@@ -1399,10 +1491,55 @@ def cmd_diario(args: argparse.Namespace, config: AppConfig, console: Console) ->
 
     transactions, cut_rates = load_workbook_state(config.excel_path, config.default_commission_rate)
     today = _current_date()
+    effective_semana: str | None = args.semana
+
+    if effective_semana == _INTERACTIVE_WEEK_SENTINEL:
+        try:
+            validate_exclusive_date_filters(
+                dia=args.dia,
+                semana=effective_semana,
+                mes=args.mes,
+                desde=args.desde,
+                hasta=args.hasta,
+                todo=bool(args.todo),
+            )
+        except ValueError as exc:
+            console.print(f"[bold red]Filtro inválido:[/bold red] {exc}")
+            console.print(
+                "[dim]Consulte [cyan]branded diario --help[/cyan] para ver formatos válidos.[/dim]"
+            )
+            return 2
+
+        week_options = list_available_weeks(transactions, reference_date=today)
+        if not week_options:
+            console.print(
+                Panel(
+                    "El libro aún no tiene transacciones registradas para listar semanas ISO.\n"
+                    "Ejecute [cyan]branded cargar[/cyan] para registrar movimientos.",
+                    title="Resumen Diario Operativo — Sin Registros",
+                    border_style="yellow",
+                )
+            )
+            return 0
+
+        active_prompter = prompter if prompter is not None else _InteractivePrompter(console)
+        try:
+            picked_week = _select_week_interactively(console, active_prompter, week_options)
+        except EOFError:
+            console.print(
+                "[bold red]Error de lectura interactiva:[/bold red] No hay entrada disponible "
+                "para el menú de semanas. Use [cyan]--semana 0[/cyan], [cyan]--semana -1[/cyan] "
+                "o [cyan]--semana YYYY-Www[/cyan]."
+            )
+            return 1
+        if picked_week is None:
+            return 0
+        effective_semana = picked_week
+
     try:
         filter_spec = resolve_date_filter(
             dia=args.dia,
-            semana=args.semana,
+            semana=effective_semana,
             mes=args.mes,
             desde=args.desde,
             hasta=args.hasta,
@@ -1558,9 +1695,14 @@ def build_arg_parser(console: Console | None = None) -> _RichArgumentParser:
     )
     p_diario.add_argument(
         "--semana",
-        type=str,
+        nargs="?",
+        const=_INTERACTIVE_WEEK_SENTINEL,
         default=None,
-        help="Semana ISO (Lun-Dom): YYYY-Www, 'actual', 'anterior' o fecha YYYY-MM-DD.",
+        type=str,
+        help=(
+            "Semana ISO (Lun-Dom): sin valor abre menú interactivo; "
+            "o 0, -1, -2..., YYYY-Www, 'actual', 'anterior', YYYY-MM-DD."
+        ),
     )
     p_diario.add_argument(
         "--mes",
@@ -1664,7 +1806,7 @@ def main(
         if args.command == "cargar":
             return cmd_cargar(args, config, active_console, prompter, stdin_text=stdin_text)
         if args.command == "diario":
-            return cmd_diario(args, config, active_console)
+            return cmd_diario(args, config, active_console, prompter)
         if args.command == "corte":
             return cmd_corte(args, config, active_console, prompter)
         if args.command == "estado":

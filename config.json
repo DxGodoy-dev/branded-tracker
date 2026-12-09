@@ -4,5 +4,6 @@
   "reports_dir": "reports",
   "default_commission_rate": "0.55",
   "alert_threshold_usd": "100.00",
-  "default_editor": "nano"
+  "default_editor": "nano",
+  "sync_copy_path": null
 }

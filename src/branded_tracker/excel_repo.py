@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
@@ -23,6 +24,7 @@ from branded_tracker.models import (
     Category,
     CutRateInfo,
     StoredTransaction,
+    SyncCopyResult,
     TransactionStatus,
     parse_decimal_strict,
 )
@@ -952,6 +954,84 @@ def close_pending_cut(
     updated_cuts.sort(key=lambda c: c.numero)
 
     return save_workbook_state(xlsx_path, backup_dir, updated_txs, updated_cuts)
+
+
+def _same_resolved_path(path_a: Path, path_b: Path) -> bool:
+    """Compare two paths safely even when FUSE/9p mounts reject symlink resolution."""
+    try:
+        return path_a.resolve() == path_b.resolve()
+    except OSError:
+        return Path(os.path.abspath(path_a)) == Path(os.path.abspath(path_b))
+
+
+def sync_workbook_copy(
+    source_xlsx: Path,
+    sync_copy_path: Path | None,
+) -> SyncCopyResult | None:
+    """Copy source_xlsx to sync_copy_path safely across FUSE/9p mounts without mkdir."""
+    if sync_copy_path is None:
+        return None
+    if not source_xlsx.exists():
+        return SyncCopyResult(
+            synced=False,
+            destination=None,
+            warning=f"El archivo origen no existe: {source_xlsx}",
+        )
+
+    if sync_copy_path.exists() and sync_copy_path.is_dir():
+        target_dir = sync_copy_path
+        destination = sync_copy_path / source_xlsx.name
+    elif sync_copy_path.suffix.lower() == ".xlsx":
+        target_dir = sync_copy_path.parent
+        destination = sync_copy_path
+    else:
+        target_dir = sync_copy_path
+        destination = sync_copy_path / source_xlsx.name
+
+    if not target_dir.exists() or not target_dir.is_dir():
+        return SyncCopyResult(
+            synced=False,
+            destination=destination,
+            warning=(
+                f"El directorio destino no existe o no está montado: {target_dir}. "
+                "Verifique que Google Drive esté compartido con Linux/Crostini."
+            ),
+        )
+
+    if destination.exists() and destination.is_dir():
+        return SyncCopyResult(
+            synced=False,
+            destination=destination,
+            warning=f"La ruta destino apunta a un directorio en lugar de un archivo: {destination}",
+        )
+
+    if _same_resolved_path(source_xlsx, destination):
+        return SyncCopyResult(
+            synced=False,
+            destination=destination,
+            warning=(
+                f"La ruta de sincronización ({destination}) coincide con el archivo origen "
+                f"({source_xlsx}); copia omitida para evitar sobrescribirse a sí mismo."
+            ),
+        )
+
+    tmp_dest = target_dir / f".{destination.name}.{os.getpid()}.sync.tmp"
+    try:
+        shutil.copyfile(source_xlsx, tmp_dest)
+        os.replace(tmp_dest, destination)
+        return SyncCopyResult(synced=True, destination=destination, warning=None)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp_dest.unlink(missing_ok=True)
+        try:
+            shutil.copyfile(source_xlsx, destination)
+            return SyncCopyResult(synced=True, destination=destination, warning=None)
+        except OSError as exc:
+            return SyncCopyResult(
+                synced=False,
+                destination=destination,
+                warning=f"No se pudo copiar el libro a {destination}: {exc}",
+            )
 
 
 def _contains_error_token(val: object) -> bool:

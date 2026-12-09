@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import re
+import shutil
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -19,8 +21,14 @@ from branded_tracker.excel_repo import (
     close_pending_cut,
     load_workbook_state,
     save_workbook_state,
+    sync_workbook_copy,
 )
-from branded_tracker.models import CutRateInfo, StoredTransaction, TransactionStatus
+from branded_tracker.models import (
+    CutRateInfo,
+    StoredTransaction,
+    TransactionStatus,
+    load_app_config,
+)
 
 
 def test_migration_strips_padding_creates_backup_and_preserves_data(
@@ -383,3 +391,114 @@ def test_audit_workbook_rejects_xlfn_inverted_dates_and_allows_empty_corte1(
     assert empty_audit.schema_migrated is True
     assert empty_audit.formula_errors == ()
     assert build_transacciones_formulas(2, 2)[3].startswith("=IFERROR")
+
+
+def test_load_app_config_sync_copy_path_variants(tmp_path: Path) -> None:
+    # 1. Missing sync_copy_path -> None (legacy compatibility)
+    cfg_missing = tmp_path / "cfg_missing.json"
+    cfg_missing.write_text(json.dumps({"excel_path": "Control.xlsx"}), encoding="utf-8")
+    assert load_app_config(cfg_missing).sync_copy_path is None
+
+    # 2. null or blank string -> None
+    for raw_val in (None, "", "   "):
+        cfg_null = tmp_path / "cfg_null.json"
+        cfg_null.write_text(json.dumps({"sync_copy_path": raw_val}), encoding="utf-8")
+        assert load_app_config(cfg_null).sync_copy_path is None
+
+    # 3. Relative path resolves against config.json directory
+    cfg_rel = tmp_path / "cfg_rel.json"
+    cfg_rel.write_text(json.dumps({"sync_copy_path": "drive_sync"}), encoding="utf-8")
+    assert load_app_config(cfg_rel).sync_copy_path == tmp_path.resolve() / "drive_sync"
+
+    # 4. Absolute path preserved & ~ expanded
+    abs_target = tmp_path / "abs_drive"
+    cfg_abs = tmp_path / "cfg_abs.json"
+    cfg_abs.write_text(json.dumps({"sync_copy_path": str(abs_target)}), encoding="utf-8")
+    assert load_app_config(cfg_abs).sync_copy_path == abs_target
+
+    cfg_tilde = tmp_path / "cfg_tilde.json"
+    cfg_tilde.write_text(json.dumps({"sync_copy_path": "~/DriveSync"}), encoding="utf-8")
+    assert load_app_config(cfg_tilde).sync_copy_path == Path.home() / "DriveSync"
+
+    # 5. Invalid non-string type raises ValueError
+    for bad_val in (123, True, ["a"]):
+        cfg_bad = tmp_path / "cfg_bad.json"
+        cfg_bad.write_text(json.dumps({"sync_copy_path": bad_val}), encoding="utf-8")
+        with pytest.raises(ValueError, match="sync_copy_path inválido"):
+            load_app_config(cfg_bad)
+
+
+def test_sync_workbook_copy_guards_and_fuse_fallback(
+    legacy_workbook_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source_bytes = legacy_workbook_path.read_bytes()
+
+    # 1. Disabled when sync_copy_path is None
+    assert sync_workbook_copy(legacy_workbook_path, None) is None
+
+    # 2. Existing directory -> writes dest / source.name
+    dir_target = tmp_path / "drive_dir"
+    dir_target.mkdir()
+    res_dir = sync_workbook_copy(legacy_workbook_path, dir_target)
+    assert res_dir is not None
+    assert res_dir.synced is True
+    assert res_dir.destination == dir_target / legacy_workbook_path.name
+    assert res_dir.destination.read_bytes() == source_bytes
+
+    # 3. Explicit .xlsx file path -> writes exact filename
+    file_target = dir_target / "Copia_Drive.xlsx"
+    res_file = sync_workbook_copy(legacy_workbook_path, file_target)
+    assert res_file is not None
+    assert res_file.synced is True
+    assert res_file.destination == file_target
+    assert file_target.read_bytes() == source_bytes
+
+    # 4. Missing directory (unmounted Drive) -> synced=False and NEVER creates folders
+    missing_mount = tmp_path / "mnt" / "chromeos" / "GoogleDrive" / "MyDrive"
+    res_missing = sync_workbook_copy(legacy_workbook_path, missing_mount)
+    assert res_missing is not None
+    assert res_missing.synced is False
+    assert res_missing.warning is not None
+    assert "no existe o no está montado" in res_missing.warning
+    assert not (tmp_path / "mnt").exists()
+
+    # 5. Self-copy guard (both direct file and parent directory)
+    res_self_file = sync_workbook_copy(legacy_workbook_path, legacy_workbook_path)
+    assert res_self_file is not None
+    assert res_self_file.synced is False
+    assert res_self_file.warning is not None
+    assert "sobrescribirse a sí mismo" in res_self_file.warning
+
+    res_self_dir = sync_workbook_copy(legacy_workbook_path, legacy_workbook_path.parent)
+    assert res_self_dir is not None
+    assert res_self_dir.synced is False
+
+    # 6. FUSE/9p fallback: os.replace raises PermissionError -> fallback copyfile succeeds, no .tmp
+    fallback_dir = tmp_path / "fuse_mount"
+    fallback_dir.mkdir()
+
+    def _fail_replace(_src: Path | str, _dst: Path | str) -> None:
+        raise PermissionError("FUSE/9p rename blocked")
+
+    monkeypatch.setattr("branded_tracker.excel_repo.os.replace", _fail_replace)
+    res_fallback = sync_workbook_copy(legacy_workbook_path, fallback_dir)
+    assert res_fallback is not None
+    assert res_fallback.synced is True
+    assert res_fallback.destination == fallback_dir / legacy_workbook_path.name
+    assert res_fallback.destination.read_bytes() == source_bytes
+    assert list(fallback_dir.glob("*.sync.tmp")) == []
+
+    # 7. Total write failure -> synced=False, no .tmp, source_xlsx untouched byte-for-byte
+    def _fail_copyfile(_src: Path | str, _dst: Path | str) -> str:
+        raise OSError("Read-only mount")
+
+    monkeypatch.setattr(shutil, "copyfile", _fail_copyfile)
+    res_fail = sync_workbook_copy(legacy_workbook_path, fallback_dir)
+    assert res_fail is not None
+    assert res_fail.synced is False
+    assert res_fail.warning is not None
+    assert "No se pudo copiar" in res_fail.warning
+    assert list(fallback_dir.glob("*.sync.tmp")) == []
+    assert legacy_workbook_path.read_bytes() == source_bytes

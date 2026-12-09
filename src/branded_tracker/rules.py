@@ -29,6 +29,7 @@ from branded_tracker.models import (
     RejectionResolution,
     StoredTransaction,
     TransactionStatus,
+    WeekOption,
     WorkerDailyReport,
     WorkerDailyRow,
     WorkerImpact,
@@ -621,8 +622,24 @@ def evaluate_threshold_alert(
 _ISO_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ISO_WEEK_RE = re.compile(r"^(\d{4})-[Ww](\d{1,2})$")
 _ISO_MONTH_RE = re.compile(r"^(\d{4})-(\d{2})$")
+_RELATIVE_WEEK_RE = re.compile(r"^(?:0|-[1-9]\d*)$")
+_INVALID_INT_WEEK_RE = re.compile(r"^(?:\+?\d+|-0+)$")
 _SLUG_UNSAFE_RE = re.compile(r"[^a-z0-9_-]+")
 _SLUG_MULTI_UNDER_RE = re.compile(r"_+")
+_SPANISH_MONTH_ABBR: tuple[str, ...] = (
+    "ene",
+    "feb",
+    "mar",
+    "abr",
+    "may",
+    "jun",
+    "jul",
+    "ago",
+    "sep",
+    "oct",
+    "nov",
+    "dic",
+)
 
 
 def _sanitize_slug(value: str) -> str:
@@ -676,13 +693,28 @@ def _parse_day_arg(raw: str, today: date) -> date:
 
 
 def _resolve_week_bounds(raw: str, today: date) -> tuple[int, int, date, date]:
-    """Parse 'actual', 'anterior', YYYY-Www, or YYYY-MM-DD into (iso_y, iso_w, mon, sun)."""
+    """Parse 0, -N, 'actual', 'anterior', YYYY-Www, or YYYY-MM-DD into ISO bounds."""
     cleaned = raw.strip()
     lowered = cleaned.lower()
-    if lowered == "actual":
+    if lowered in ("actual", "0"):
         iso_year, iso_week, _ = today.isocalendar()
     elif lowered == "anterior":
         iso_year, iso_week, _ = (today - timedelta(days=7)).isocalendar()
+    elif _RELATIVE_WEEK_RE.match(cleaned):
+        offset = int(cleaned)
+        try:
+            target_dt = today + timedelta(weeks=offset)
+        except OverflowError as exc:
+            msg = f"Desplazamiento de semana fuera de rango de calendario: {raw!r}."
+            raise ValueError(msg) from exc
+        iso_year, iso_week, _ = target_dt.isocalendar()
+    elif _INVALID_INT_WEEK_RE.match(cleaned):
+        msg = (
+            f"Índice de semana inválido: {raw!r}. Use 0 (semana actual), "
+            "-1 (semana pasada), -2, ...; o ejecute 'branded diario --semana' "
+            "sin valor para elegir desde el menú numerado."
+        )
+        raise ValueError(msg)
     elif (week_match := _ISO_WEEK_RE.match(cleaned)) is not None:
         iso_year = int(week_match.group(1))
         iso_week = int(week_match.group(2))
@@ -695,8 +727,8 @@ def _resolve_week_bounds(raw: str, today: date) -> tuple[int, int, date, date]:
         iso_year, iso_week, _ = dt.isocalendar()
     else:
         msg = (
-            f"Semana inválida: {raw!r}. Use YYYY-Www (ej. 2026-W49), "
-            "'actual', 'anterior' o una fecha YYYY-MM-DD."
+            f"Semana inválida: {raw!r}. Use 0, -1, -2, ..., YYYY-Www (ej. 2026-W49), "
+            "'actual', 'anterior', una fecha YYYY-MM-DD o '--semana' sin valor."
         )
         raise ValueError(msg)
 
@@ -708,6 +740,84 @@ def _resolve_week_bounds(raw: str, today: date) -> tuple[int, int, date, date]:
         raise ValueError(msg) from exc
 
     return iso_year, iso_week, monday, sunday
+
+
+def _format_spanish_week_range(monday: date, sunday: date) -> str:
+    """Format Monday..Sunday range concisely in Spanish (e.g. 'Lun 30 nov -> Dom 06 dic 2026')."""
+    m_mon = _SPANISH_MONTH_ABBR[monday.month - 1]
+    m_sun = _SPANISH_MONTH_ABBR[sunday.month - 1]
+    if monday.year == sunday.year:
+        return f"Lun {monday.day:02d} {m_mon} -> Dom {sunday.day:02d} {m_sun} {sunday.year}"
+    start_str = f"Lun {monday.day:02d} {m_mon} {monday.year}"
+    end_str = f"Dom {sunday.day:02d} {m_sun} {sunday.year}"
+    return f"{start_str} -> {end_str}"
+
+
+def list_available_weeks(
+    transactions: Sequence[StoredTransaction],
+    *,
+    reference_date: date | None = None,
+) -> list[WeekOption]:
+    """Return available ISO weeks ordered newest-first with worker-base metrics."""
+    if not transactions:
+        return []
+
+    today = reference_date if reference_date is not None else date.today()
+    cur_year, cur_week, _ = today.isocalendar()
+    cur_monday = date.fromisocalendar(cur_year, cur_week, 1)
+
+    week_keys: set[tuple[int, int]] = {(cur_year, cur_week)}
+    active_dates: dict[tuple[int, int], set[date]] = {}
+    worker_pts: dict[tuple[int, int], int] = {}
+
+    for tx in transactions:
+        tx_y, tx_w, _ = tx.fecha.isocalendar()
+        key = (tx_y, tx_w)
+        week_keys.add(key)
+
+        _, impact = classify_transaction(tx.estado, tx.tipo)
+        if impact == WorkerImpact.NO:
+            continue
+
+        active_dates.setdefault(key, set()).add(tx.fecha)
+        worker_pts[key] = worker_pts.get(key, 0) + compute_worker_points(impact, tx.puntos)
+
+    options: list[WeekOption] = []
+    for index, (iso_year, iso_week) in enumerate(sorted(week_keys, reverse=True), start=1):
+        monday = date.fromisocalendar(iso_year, iso_week, 1)
+        sunday = date.fromisocalendar(iso_year, iso_week, 7)
+        week_code = f"{iso_year:04d}-W{iso_week:02d}"
+        relative_offset = (monday - cur_monday).days // 7
+        if relative_offset == 0:
+            relative_label = "Semana actual"
+        elif relative_offset == -1:
+            relative_label = "Semana pasada"
+        elif relative_offset < -1:
+            relative_label = f"Hace {abs(relative_offset)} semanas"
+        else:
+            relative_label = week_code
+
+        pts = worker_pts.get((iso_year, iso_week), 0)
+        equiv_usd = (Decimal(pts) / POINTS_PER_USD).quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+
+        options.append(
+            WeekOption(
+                index=index,
+                iso_year=iso_year,
+                iso_week=iso_week,
+                week_code=week_code,
+                monday=monday,
+                sunday=sunday,
+                relative_offset=relative_offset,
+                relative_label=relative_label,
+                range_label=_format_spanish_week_range(monday, sunday),
+                active_days=len(active_dates.get((iso_year, iso_week), ())),
+                base_trabajador_pts=pts,
+                equivalente_usd=equiv_usd,
+            )
+        )
+
+    return options
 
 
 def _resolve_month_bounds(raw: str, today: date) -> tuple[int, int, date, date]:
@@ -735,7 +845,7 @@ def _resolve_month_bounds(raw: str, today: date) -> tuple[int, int, date, date]:
     return year, month, date(year, month, 1), date(year, month, last_day)
 
 
-def resolve_date_filter(
+def validate_exclusive_date_filters(
     *,
     dia: str | None = None,
     semana: str | None = None,
@@ -743,12 +853,8 @@ def resolve_date_filter(
     desde: str | None = None,
     hasta: str | None = None,
     todo: bool = False,
-    include_empty_days: bool = False,
-    cut_rates: Sequence[CutRateInfo] = (),
-    reference_date: date | None = None,
-) -> DateFilterSpec:
-    """Resolve mutually exclusive CLI date filters or default to active pending cut."""
-    today = reference_date if reference_date is not None else date.today()
+) -> None:
+    """Validate that at most one mutually exclusive date filter group is active."""
     has_range = desde is not None or hasta is not None
     active_groups: list[str] = []
     if dia is not None:
@@ -766,6 +872,31 @@ def resolve_date_filter(
         joined = ", ".join(active_groups)
         msg = f"Filtros mutuamente excluyentes: no combine {joined}."
         raise ValueError(msg)
+
+
+def resolve_date_filter(
+    *,
+    dia: str | None = None,
+    semana: str | None = None,
+    mes: str | None = None,
+    desde: str | None = None,
+    hasta: str | None = None,
+    todo: bool = False,
+    include_empty_days: bool = False,
+    cut_rates: Sequence[CutRateInfo] = (),
+    reference_date: date | None = None,
+) -> DateFilterSpec:
+    """Resolve mutually exclusive CLI date filters or default to active pending cut."""
+    today = reference_date if reference_date is not None else date.today()
+    validate_exclusive_date_filters(
+        dia=dia,
+        semana=semana,
+        mes=mes,
+        desde=desde,
+        hasta=hasta,
+        todo=todo,
+    )
+    has_range = desde is not None or hasta is not None
 
     if dia is not None:
         target = _parse_day_arg(dia, today)

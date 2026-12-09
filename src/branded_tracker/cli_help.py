@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -98,7 +99,7 @@ _COMMAND_SPECS: dict[str, _CommandHelpSpec] = {
             "el corte pendiente; excluye retiros, bonos y rechazadas sin crédito) en Rich y .txt."
         ),
         usage=(
-            "branded diario [--dia <VAL> | --semana <VAL> | --mes <VAL> | "
+            "branded diario [--dia <VAL> | --semana [VAL] | --mes <VAL> | "
             "--desde <VAL> --hasta <VAL> | --todo] [--incluir-vacios] [--no-guardar] "
             "[--config <RUTA>] [-h]"
         ),
@@ -113,12 +114,13 @@ _COMMAND_SPECS: dict[str, _CommandHelpSpec] = {
                 description="Filtra exactamente una fecha calendario.",
             ),
             _FlagHelp(
-                flag="--semana <VAL>",
-                fmt="YYYY-Www | actual | anterior | YYYY-MM-DD",
+                flag="--semana [VAL]",
+                fmt="(vacío) | 0 | -1..-N | YYYY-Www | actual | anterior | YYYY-MM-DD",
                 default="Corte pendiente activo",
                 description=(
-                    "Filtra semana ISO-8601 completa (Lunes a Domingo). "
-                    "Si recibe fecha YYYY-MM-DD, toma su semana ISO."
+                    "Filtra semana ISO-8601 completa (Lunes a Domingo). Sin valor abre menú "
+                    "interactivo numerado; acepta índice relativo (0=actual, -1=pasada, -2...), "
+                    "código YYYY-Www o fecha YYYY-MM-DD."
                 ),
             ),
             _FlagHelp(
@@ -165,6 +167,8 @@ _COMMAND_SPECS: dict[str, _CommandHelpSpec] = {
         ),
         examples=(
             "uv run branded diario",
+            "uv run branded diario --semana",
+            "uv run branded diario --semana -1",
             "uv run branded diario --dia ayer",
             "uv run branded diario --semana 2026-W49 --incluir-vacios",
             "uv run branded diario --mes actual --no-guardar",
@@ -175,7 +179,8 @@ _COMMAND_SPECS: dict[str, _CommandHelpSpec] = {
         name="corte",
         summary=(
             "Muestra el desglose y periodo (Inicio / Cierre proyectado) del corte pendiente, "
-            "registra el pago real en USD, cierra como (Pagado) y abre el siguiente corte."
+            "registra el pago real en USD, cierra como (Pagado), abre el siguiente corte y "
+            "sincroniza copia si sync_copy_path está configurado."
         ),
         usage="branded corte [--fecha-cierre <YYYY-MM-DD>] [--config <RUTA>] [-h]",
         main_flags_summary="--fecha-cierre <YYYY-MM-DD>, --config <RUTA>",
@@ -274,7 +279,8 @@ def render_main_help(console: Console) -> None:
     examples_lines = [
         "uv run branded estado",
         "uv run branded cargar --file lote.txt --saldo 1532",
-        "uv run branded diario --semana actual",
+        "uv run branded diario --semana",
+        "uv run branded diario --semana -1",
         "uv run branded diario --mes 2026-12 --no-guardar",
         "uv run branded corte",
         "uv run branded auditar --saldo-actual 1532",
@@ -297,7 +303,7 @@ def render_subcommand_help(console: Console, command: str) -> None:
 
     console.print(
         Panel(
-            f"[bold]Uso:[/bold] [cyan]{spec.usage}[/cyan]\n\n{spec.summary}",
+            f"[bold]Uso:[/bold] [cyan]{escape(spec.usage)}[/cyan]\n\n{spec.summary}",
             title=f"Ayuda del Subcomando: branded {spec.name}",
             border_style="cyan",
         )
@@ -314,7 +320,12 @@ def render_subcommand_help(console: Console, command: str) -> None:
     flags_table.add_column("Descripción")
 
     for flag in spec.flags:
-        flags_table.add_row(flag.flag, flag.fmt, flag.default, flag.description)
+        flags_table.add_row(
+            escape(flag.flag),
+            escape(flag.fmt),
+            escape(flag.default),
+            escape(flag.description),
+        )
     console.print(flags_table)
 
     if spec.name == "cargar":
@@ -328,7 +339,10 @@ def render_subcommand_help(console: Console, command: str) -> None:
                 "guarda anti doble-reversión y muestra un resumen antes de guardar.\n"
                 "• [bold]Aviso de salto de días (Gap Warning):[/bold] Alerta (sin bloquear) "
                 "cuando faltan días calendario entre la cola del Excel y el nuevo lote sin "
-                "ancla contigua.",
+                "ancla contigua.\n"
+                "• [bold]Sincronización automática opcional:[/bold] Si [bold]sync_copy_path[/bold] "
+                "está definido en config.json, copia el .xlsx tras guardar (aviso no bloqueante "
+                "si el destino no está montado).",
                 title="Guardas Operativas — branded cargar",
                 border_style="yellow",
             )
@@ -339,6 +353,9 @@ def render_subcommand_help(console: Console, command: str) -> None:
             Panel(
                 "• Los filtros [bold]--dia[/bold], [bold]--semana[/bold], [bold]--mes[/bold], "
                 "[bold]--desde/--hasta[/bold] y [bold]--todo[/bold] son mutuamente excluyentes.\n"
+                "• [bold]--semana[/bold] sin valor abre un menú interactivo numerado de semanas "
+                "disponibles; también acepta índices relativos ([bold]0[/bold], [bold]-1[/bold], "
+                "[bold]-2[/bold]...), [bold]YYYY-Www[/bold] o fechas [bold]YYYY-MM-DD[/bold].\n"
                 "• Sin filtros, muestra una línea de tiempo [bold]continua día a día[/bold] desde "
                 "la Fecha Inicio del [bold]corte (Pendiente) activo[/bold] hasta hoy "
                 "(marcando con [bold](-)[/bold] los días sin actividad base trabajador).\n"

@@ -47,6 +47,17 @@ def test_interactive_prompter_choice_decimal_and_int() -> None:
     assert "[1/2/c, Enter=2 (Omitir)]" in choice_out
     assert "Opción no válida" in choice_out
 
+    # ask_choice with > 5 sequential numeric keys uses compact 1..7/c range display
+    many_choices = {str(i): f"2026-W{50 - i}" for i in range(1, 8)}
+    many_choices["c"] = "Cancelar"
+    console_many = Console(record=True, width=120)
+    many_ans = iter(["8", ""])
+    p_many = _InteractivePrompter(console_many, custom_prompt=lambda _p: next(many_ans))
+    assert p_many.ask_choice("¿Semana?", many_choices, default="1") == "1"
+    many_out = console_many.export_text()
+    assert "[1..7/c, Enter=1 (2026-W49)]" in many_out
+    assert "1..7, c" in many_out
+
     # ask_optional_decimal: invalid string & <=0 -> re-prompt -> valid amount
     dec_ans = iter(["abc", "0", "-5", "25.5"])
     p_dec = _InteractivePrompter(console, custom_prompt=lambda _p: next(dec_ans))
@@ -174,7 +185,7 @@ def test_rich_help_global_and_all_subcommands() -> None:
         "diario": (
             "branded diario",
             "--dia",
-            "--semana",
+            "--semana [VAL]",
             "--mes",
             "--desde",
             "--hasta",
@@ -182,6 +193,7 @@ def test_rich_help_global_and_all_subcommands() -> None:
             "--incluir-vacios",
             "--no-guardar",
             "YYYY-Www",
+            "-1..-N",
         ),
         "corte": ("branded corte", "--fecha-cierre", "--config"),
         "auditar": ("branded auditar", "--saldo-actual"),

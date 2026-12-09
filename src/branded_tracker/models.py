@@ -116,6 +116,7 @@ class AppConfig:
     alert_threshold_usd: Decimal = DEFAULT_ALERT_THRESHOLD_USD
     default_editor: str = DEFAULT_EDITOR
     reports_dir: Path = Path(DEFAULT_REPORTS_DIRNAME)
+    sync_copy_path: Path | None = None
 
 
 def load_app_config(config_path: Path | None = None) -> AppConfig:
@@ -130,6 +131,7 @@ def load_app_config(config_path: Path | None = None) -> AppConfig:
             excel_path=base_dir / DEFAULT_EXCEL_FILENAME,
             backup_dir=base_dir / DEFAULT_BACKUP_DIRNAME,
             reports_dir=base_dir / DEFAULT_REPORTS_DIRNAME,
+            sync_copy_path=None,
         )
 
     base_dir = effective_path.resolve().parent
@@ -175,6 +177,22 @@ def load_app_config(config_path: Path | None = None) -> AppConfig:
 
     raw_editor = str(loaded.get("default_editor", DEFAULT_EDITOR)).strip() or DEFAULT_EDITOR
 
+    raw_sync = loaded.get("sync_copy_path")
+    sync_p: Path | None
+    if raw_sync is None:
+        sync_p = None
+    elif not isinstance(raw_sync, str):
+        msg = "sync_copy_path inválido en config.json: debe ser una ruta de texto o null."
+        raise ValueError(msg)
+    else:
+        cleaned_sync = raw_sync.strip()
+        if not cleaned_sync:
+            sync_p = None
+        else:
+            sync_p = Path(cleaned_sync).expanduser()
+            if not sync_p.is_absolute():
+                sync_p = base_dir / sync_p
+
     return AppConfig(
         excel_path=excel_p,
         backup_dir=backup_p,
@@ -182,6 +200,7 @@ def load_app_config(config_path: Path | None = None) -> AppConfig:
         alert_threshold_usd=threshold,
         default_editor=raw_editor,
         reports_dir=reports_p,
+        sync_copy_path=sync_p,
     )
 
 
@@ -443,3 +462,30 @@ class WorkerDailyReport:
     total_days: int = 0
     active_days: int = 0
     is_continuous: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class WeekOption:
+    """Selectable ISO-8601 week summary for interactive 'branded diario --semana'."""
+
+    index: int
+    iso_year: int
+    iso_week: int
+    week_code: str
+    monday: date
+    sunday: date
+    relative_offset: int
+    relative_label: str
+    range_label: str
+    active_days: int
+    base_trabajador_pts: int
+    equivalente_usd: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class SyncCopyResult:
+    """Result of copying the saved workbook to an external synchronized path."""
+
+    synced: bool
+    destination: Path | None
+    warning: str | None = None

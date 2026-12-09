@@ -23,7 +23,12 @@ from branded_tracker.excel_repo import (
 from branded_tracker.models import CutRateInfo, TransactionStatus
 
 
-def _write_test_config(tmp_path: Path, xlsx_path: Path, editor: str = "nano") -> Path:
+def _write_test_config(
+    tmp_path: Path,
+    xlsx_path: Path,
+    editor: str = "nano",
+    sync_copy_path: str | None = None,
+) -> Path:
     cfg = tmp_path / "config.json"
     cfg.write_text(
         json.dumps(
@@ -33,6 +38,7 @@ def _write_test_config(tmp_path: Path, xlsx_path: Path, editor: str = "nano") ->
                 "default_commission_rate": "0.55",
                 "alert_threshold_usd": "100.00",
                 "default_editor": editor,
+                "sync_copy_path": sync_copy_path,
             }
         ),
         encoding="utf-8",
@@ -430,3 +436,99 @@ def test_cli_corte_fecha_cierre_validation_and_manual_override(
     out_ok = console_ok.export_text()
     assert "Cierre proyectado: 2026-12-05 (8 días)" in out_ok
     assert "Inicio: 2026-12-05 | Cierre: En curso" in out_ok
+
+
+def test_cli_sync_copy_path_cargar_corte_estado_and_non_blocking_warning(
+    legacy_workbook_path: Path,
+    tmp_path: Path,
+) -> None:
+    # 1. Folder containing Rich markup brackets [Drive] verifies markup escaping
+    drive_dir = tmp_path / "Google [Drive]"
+    drive_dir.mkdir()
+    cfg_dir = _write_test_config(tmp_path, legacy_workbook_path, sync_copy_path=str(drive_dir))
+
+    # 'estado' shows discreet Sync Drive line when configured
+    c_estado = Console(record=True, width=140)
+    assert main(["estado", "--config", str(cfg_dir)], console=c_estado) == 0
+    assert f"Sync Drive: {drive_dir}" in c_estado.export_text()
+
+    # Cancelled cargar & 0-new-rows cargar must NOT trigger sync
+    batch_dup = tmp_path / "dup.txt"
+    batch_dup.write_text("Gift\tSurvey not a match\t2 Points\tDec 4\n", encoding="utf-8")
+    c_cancel = Console(record=True, width=140)
+    ans_cancel = _make_prompt_feeder(["2", "n"])
+    assert (
+        main(
+            ["cargar", "--file", str(batch_dup), "--config", str(cfg_dir)],
+            console=c_cancel,
+            prompt_fn=lambda _p: next(ans_cancel),
+        )
+        == 0
+    )
+    assert "Copia sincronizada" not in c_cancel.export_text()
+    assert not (drive_dir / legacy_workbook_path.name).exists()
+
+    # Successful cargar triggers sync into directory target
+    batch_new = tmp_path / "new.txt"
+    batch_new.write_text(
+        "Survey\tSurvey Completion - Survey for you!\t150 Points\tDec 5\n",
+        encoding="utf-8",
+    )
+    c_cargar = Console(record=True, width=140)
+    ans_cargar = _make_prompt_feeder(["s", ""])
+    rc_cargar = main(
+        ["cargar", "--file", str(batch_new), "--config", str(cfg_dir)],
+        console=c_cargar,
+        prompt_fn=lambda _p: next(ans_cargar),
+    )
+    assert rc_cargar == 0
+    synced_in_dir = drive_dir / legacy_workbook_path.name
+    assert synced_in_dir.exists()
+    assert synced_in_dir.read_bytes() == legacy_workbook_path.read_bytes()
+    assert f"Copia sincronizada en: {synced_in_dir}" in " ".join(c_cargar.export_text().split())
+
+    # Successful corte triggers sync into explicit .xlsx target
+    xlsx_target = tmp_path / "Drive_Mirror [v2].xlsx"
+    cfg_file = _write_test_config(tmp_path, legacy_workbook_path, sync_copy_path=str(xlsx_target))
+    c_corte = Console(record=True, width=140)
+    ans_corte = _make_prompt_feeder(["", "s"])
+    rc_corte = main(
+        ["corte", "--config", str(cfg_file)],
+        console=c_corte,
+        prompt_fn=lambda _p: next(ans_corte),
+    )
+    assert rc_corte == 0
+    assert xlsx_target.exists()
+    assert xlsx_target.read_bytes() == legacy_workbook_path.read_bytes()
+    assert f"Copia sincronizada en: {xlsx_target}" in " ".join(c_corte.export_text().split())
+
+    # Unmounted/missing sync_copy_path shows yellow non-blocking warning and returns 0
+    unmounted_path = tmp_path / "mnt_missing" / "GoogleDrive" / "MyDrive"
+    cfg_unmounted = _write_test_config(
+        tmp_path, legacy_workbook_path, sync_copy_path=str(unmounted_path)
+    )
+    batch_c3 = tmp_path / "c3.txt"
+    batch_c3.write_text(
+        "Survey\tSurvey Completion - Survey for you!\t100 Points\tDec 6\n",
+        encoding="utf-8",
+    )
+    c_warn = Console(record=True, width=140)
+    ans_warn = _make_prompt_feeder(["s", ""])
+    rc_warn = main(
+        ["cargar", "--file", str(batch_c3), "--config", str(cfg_unmounted)],
+        console=c_warn,
+        prompt_fn=lambda _p: next(ans_warn),
+    )
+    assert rc_warn == 0
+    warn_out = c_warn.export_text()
+    assert "Fallo en Copia de Sincronización (No Bloqueante)" in warn_out
+    assert "se guardaron correctamente" in warn_out
+    assert not (tmp_path / "mnt_missing").exists()
+    txs_final, _ = load_workbook_state(legacy_workbook_path, Decimal("0.55"))
+    assert any(tx.fecha == date(2026, 12, 6) for tx in txs_final)
+
+    # Without sync_copy_path configured, estado omits Sync Drive line
+    cfg_none = _write_test_config(tmp_path, legacy_workbook_path, sync_copy_path=None)
+    c_estado_none = Console(record=True, width=140)
+    assert main(["estado", "--config", str(cfg_none)], console=c_estado_none) == 0
+    assert "Sync Drive:" not in c_estado_none.export_text()

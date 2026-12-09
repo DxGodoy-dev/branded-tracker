@@ -12,7 +12,7 @@ import pytest
 from rich.console import Console
 
 from branded_tracker.cli import main
-from branded_tracker.excel_repo import close_pending_cut, load_workbook_state
+from branded_tracker.excel_repo import close_pending_cut, load_workbook_state, save_workbook_state
 from branded_tracker.models import (
     CutRateInfo,
     DateFilterMode,
@@ -21,7 +21,11 @@ from branded_tracker.models import (
     load_app_config,
 )
 from branded_tracker.reports import format_daily_report_txt, save_daily_report_txt
-from branded_tracker.rules import build_worker_daily_report, resolve_date_filter
+from branded_tracker.rules import (
+    build_worker_daily_report,
+    list_available_weeks,
+    resolve_date_filter,
+)
 
 
 def test_resolve_date_filter_day_week_month_range_and_shortcuts() -> None:
@@ -466,3 +470,313 @@ def test_explicit_filters_with_incluir_vacios_flag(
     )
     assert rc == 0
     assert "TOTAL (7 días | 3 con actividad)" in console.export_text()
+
+
+def test_resolve_date_filter_relative_weeks_and_validation() -> None:
+    ref = date(2026, 12, 9)  # 2026-W50 (Mon Dec 7 .. Sun Dec 13)
+
+    spec_0 = resolve_date_filter(semana="0", reference_date=ref)
+    spec_act = resolve_date_filter(semana="actual", reference_date=ref)
+    assert spec_0 == spec_act
+    assert spec_0.start_date == date(2026, 12, 7)
+    assert spec_0.end_date == date(2026, 12, 13)
+    assert spec_0.slug == "semana_2026-w50"
+
+    spec_m1 = resolve_date_filter(semana="-1", reference_date=ref)
+    spec_ant = resolve_date_filter(semana="anterior", reference_date=ref)
+    assert spec_m1 == spec_ant
+    assert spec_m1.start_date == date(2026, 11, 30)
+    assert spec_m1.end_date == date(2026, 12, 6)
+    assert spec_m1.slug == "semana_2026-w49"
+
+    spec_m2 = resolve_date_filter(semana="-2", reference_date=ref)
+    assert spec_m2.start_date == date(2026, 11, 23)
+    assert spec_m2.end_date == date(2026, 11, 29)
+    assert spec_m2.slug == "semana_2026-w48"
+
+    spec_m10 = resolve_date_filter(semana="-10", reference_date=ref)
+    assert spec_m10.start_date == date(2026, 9, 28)
+    assert spec_m10.end_date == date(2026, 10, 4)
+
+    # ISO year boundary across 2026-W53 (53-week ISO year)
+    spec_cross = resolve_date_filter(semana="-1", reference_date=date(2027, 1, 6))
+    assert spec_cross.slug == "semana_2026-w53"
+    assert spec_cross.start_date == date(2026, 12, 28)
+    assert spec_cross.end_date == date(2027, 1, 3)
+
+    for bad in ("1", "2", "+1", "+0", "-0"):
+        with pytest.raises(ValueError, match="Índice de semana inválido"):
+            resolve_date_filter(semana=bad, reference_date=ref)
+
+    for bad_fmt in ("", "-1.5", "abc"):
+        with pytest.raises(ValueError, match="Semana inválida"):
+            resolve_date_filter(semana=bad_fmt, reference_date=ref)
+
+    with pytest.raises(ValueError, match="fuera de rango"):
+        resolve_date_filter(semana="-99999999", reference_date=ref)
+
+
+def test_list_available_weeks_metrics_ordering_and_cross_year(
+    legacy_workbook_path: Path,
+) -> None:
+    assert list_available_weeks([], reference_date=date(2026, 12, 9)) == []
+
+    txs, _ = load_workbook_state(legacy_workbook_path, Decimal("0.55"))
+    weeks = list_available_weeks(txs, reference_date=date(2026, 12, 9))
+
+    # Ref 2026-12-09 (W50) adds current empty week + W49, W48, W47, W45 (W46 has 0 txs)
+    assert [w.week_code for w in weeks] == [
+        "2026-W50",
+        "2026-W49",
+        "2026-W48",
+        "2026-W47",
+        "2026-W45",
+    ]
+    assert [w.index for w in weeks] == [1, 2, 3, 4, 5]
+    assert weeks[0].relative_label == "Semana actual"
+    assert weeks[0].active_days == 0
+    assert weeks[0].base_trabajador_pts == 0
+    assert weeks[0].equivalente_usd == Decimal("0.00")
+
+    # W49: Nov 30 (-68), Dec 3 (4765), Dec 4 (121) -> 4818 pts (excludes Dec 2 Withdrawal)
+    w49 = weeks[1]
+    assert w49.relative_label == "Semana pasada"
+    assert w49.range_label == "Lun 30 nov -> Dom 06 dic 2026"
+    assert w49.active_days == 3
+    assert w49.base_trabajador_pts == 4818
+    assert w49.equivalente_usd == Decimal("48.18")
+
+    # W47: Nov 16 has ONLY Rejected (Sin crédito) 69 pts + Nov 20 Withdrawal + Nov 22 Leaderboard
+    # -> 0 worker-base active days and 0 pts!
+    w47 = weeks[3]
+    assert w47.relative_label == "Hace 3 semanas"
+    assert w47.active_days == 0
+    assert w47.base_trabajador_pts == 0
+
+    # Cross-year formatting + future clock skew fallback label
+    cross_txs = [
+        StoredTransaction(
+            row_number=2,
+            fecha=date(2026, 12, 30),
+            estado=TransactionStatus.APPROVED,
+            tipo="Survey",
+            detalles="Survey Completion",
+            puntos=250,
+            retiro_usd=None,
+            corte="Corte 1 (Pendiente)",
+        )
+    ]
+    cross_weeks = list_available_weeks(cross_txs, reference_date=date(2026, 12, 20))
+    assert cross_weeks[0].week_code == "2026-W53"
+    assert cross_weeks[0].relative_label == "2026-W53"
+    assert cross_weeks[0].range_label == "Lun 28 dic 2026 -> Dom 03 ene 2027"
+    assert cross_weeks[0].base_trabajador_pts == 250
+
+
+def test_cli_diario_semana_relative_and_argparse_forms(
+    legacy_workbook_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("branded_tracker.cli._current_date", lambda: date(2026, 12, 9))
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "excel_path": str(legacy_workbook_path),
+                "backup_dir": str(tmp_path / ".backups"),
+                "reports_dir": str(tmp_path / "reports"),
+                "default_commission_rate": "0.55",
+                "alert_threshold_usd": "100.00",
+                "default_editor": "nano",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Space form: --semana -1
+    c_space = Console(record=True, width=140)
+    rc_space = main(
+        ["diario", "--semana", "-1", "--no-guardar", "--config", str(cfg_path)],
+        console=c_space,
+    )
+    assert rc_space == 0
+    out_space = c_space.export_text()
+    assert "2026-W49" in out_space
+    assert "4,818" in out_space
+
+    # Equals form: --semana=-1
+    c_eq = Console(record=True, width=140)
+    rc_eq = main(
+        ["diario", "--semana=-1", "--no-guardar", "--config", str(cfg_path)],
+        console=c_eq,
+    )
+    assert rc_eq == 0
+    assert c_eq.export_text() == out_space
+
+    # --semana 0 (current W50 -> 0 rows) and --semana -2 with flags
+    c_zero = Console(record=True, width=140)
+    assert main(["diario", "--semana", "0", "--config", str(cfg_path)], console=c_zero) == 0
+    assert "2026-W50" in c_zero.export_text()
+
+    c_m2 = Console(record=True, width=140)
+    rc_m2 = main(
+        ["diario", "--semana", "-2", "--incluir-vacios", "--no-guardar", "--config", str(cfg_path)],
+        console=c_m2,
+    )
+    assert rc_m2 == 0
+    out_m2 = c_m2.export_text()
+    assert "2026-W48" in out_m2
+    assert "TOTAL (7 días | 2 con actividad)" in out_m2
+
+    # Positive integer rejected cleanly with code 2
+    c_pos = Console(record=True, width=140)
+    assert main(["diario", "--semana", "2", "--config", str(cfg_path)], console=c_pos) == 2
+    assert "Índice de semana inválido" in c_pos.export_text()
+
+    # Unknown short flag -x still rejected by argparse with code 2
+    c_bad_flag = Console(record=True, width=140)
+    assert main(["diario", "--semana", "-x", "--config", str(cfg_path)], console=c_bad_flag) == 2
+
+    # Help flag -h still works cleanly
+    c_help = Console(record=True, width=140)
+    assert main(["diario", "--semana", "-h"], console=c_help) == 0
+    assert "branded diario" in c_help.export_text()
+
+
+def test_cli_diario_semana_interactive_menu_flow(
+    legacy_workbook_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("branded_tracker.cli._current_date", lambda: date(2026, 12, 9))
+    reports_dir = tmp_path / "reports"
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "excel_path": str(legacy_workbook_path),
+                "backup_dir": str(tmp_path / ".backups"),
+                "reports_dir": str(reports_dir),
+                "default_commission_rate": "0.55",
+                "alert_threshold_usd": "100.00",
+                "default_editor": "nano",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Invalid choice re-prompts cleanly, then selects #2 (2026-W49)
+    ans_pick2 = iter(["99", "2"])
+    c_pick2 = Console(record=True, width=140)
+    rc_pick2 = main(
+        ["diario", "--semana", "--incluir-vacios", "--no-guardar", "--config", str(cfg_path)],
+        console=c_pick2,
+        prompt_fn=lambda _p: next(ans_pick2),
+    )
+    assert rc_pick2 == 0
+    out_pick2 = c_pick2.export_text()
+    assert "Semanas ISO Disponibles" in out_pick2
+    assert "[1/2/3/4/5/c, Enter=1 (2026-W50)]" in out_pick2
+    assert "Opción no válida" in out_pick2
+    assert "TOTAL (7 días | 3 con actividad)" in out_pick2
+    assert "4,818" in out_pick2
+
+    # 2. Enter selects default #1 (2026-W50)
+    c_enter = Console(record=True, width=140)
+    rc_enter = main(
+        ["diario", "--semana", "--config", str(cfg_path)],
+        console=c_enter,
+        prompt_fn=lambda _p: "",
+    )
+    assert rc_enter == 0
+    assert "2026-W50" in c_enter.export_text()
+
+    # 3. 'c' cancels cleanly without creating .txt
+    c_cancel = Console(record=True, width=140)
+    rc_cancel = main(
+        ["diario", "--semana", "--config", str(cfg_path)],
+        console=c_cancel,
+        prompt_fn=lambda _p: "c",
+    )
+    assert rc_cancel == 0
+    assert "Selección de semana cancelada" in c_cancel.export_text()
+    assert not reports_dir.exists()
+
+    # 4. Mutually exclusive conflict --dia hoy --semana rejects BEFORE prompting
+    called = False
+
+    def _fail_if_prompted(_p: str) -> str:
+        nonlocal called
+        called = True
+        return "1"
+
+    c_conflict = Console(record=True, width=140)
+    rc_conflict = main(
+        ["diario", "--dia", "hoy", "--semana", "--config", str(cfg_path)],
+        console=c_conflict,
+        prompt_fn=_fail_if_prompted,
+    )
+    assert rc_conflict == 2
+    assert called is False
+    assert "mutuamente excluyentes" in c_conflict.export_text()
+
+    # 5. EOFError without interactive input exits cleanly with code 1
+    def _raise_eof(_p: str) -> str:
+        raise EOFError("no tty")
+
+    c_eof = Console(record=True, width=140)
+    rc_eof = main(
+        ["diario", "--semana", "--config", str(cfg_path)],
+        console=c_eof,
+        prompt_fn=_raise_eof,
+    )
+    assert rc_eof == 1
+    assert "No hay entrada disponible" in c_eof.export_text()
+
+    # 6. >5 weeks (append W50 tx + reference_date in W51 -> 6 weeks) uses compact 1..6/c hint
+    txs_curr, cuts_curr = load_workbook_state(legacy_workbook_path, Decimal("0.55"))
+    extra_w50 = StoredTransaction(
+        row_number=len(txs_curr) + 2,
+        fecha=date(2026, 12, 8),
+        estado=TransactionStatus.APPROVED,
+        tipo="Survey",
+        detalles="Survey Completion - Extra",
+        puntos=100,
+        retiro_usd=None,
+        corte="Corte 2 (Pendiente)",
+    )
+    save_workbook_state(
+        legacy_workbook_path,
+        tmp_path / ".backups",
+        [*txs_curr, extra_w50],
+        cuts_curr,
+    )
+    monkeypatch.setattr("branded_tracker.cli._current_date", lambda: date(2026, 12, 16))
+    c_compact = Console(record=True, width=140)
+    assert (
+        main(
+            ["diario", "--semana", "--config", str(cfg_path)],
+            console=c_compact,
+            prompt_fn=lambda _p: "c",
+        )
+        == 0
+    )
+    assert "[1..6/c, Enter=1 (2026-W51)]" in c_compact.export_text()
+
+    # 7. Empty workbook informs cleanly without crash and exits 0
+    empty_xlsx = tmp_path / "Vacio.xlsx"
+    save_workbook_state(
+        empty_xlsx,
+        tmp_path / ".backups",
+        [],
+        [CutRateInfo("Corte 1 (Pendiente)", 1, False, Decimal("0.55"))],
+    )
+    empty_cfg = tmp_path / "empty_config.json"
+    empty_cfg.write_text(
+        json.dumps({"excel_path": str(empty_xlsx), "backup_dir": str(tmp_path / ".backups")}),
+        encoding="utf-8",
+    )
+    c_empty = Console(record=True, width=140)
+    assert main(["diario", "--semana", "--config", str(empty_cfg)], console=c_empty) == 0
+    assert "aún no tiene transacciones registradas" in c_empty.export_text()
