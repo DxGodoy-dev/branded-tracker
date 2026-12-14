@@ -1,4 +1,4 @@
-"""Interactive Rich CLI for branded-tracker (estado, cargar, diario, corte, auditar)."""
+"""Interactive Rich CLI for branded-tracker (estado, cargar, diario, corte, auditar, config)."""
 
 from __future__ import annotations
 
@@ -22,6 +22,16 @@ from rich.panel import Panel
 from rich.table import Table
 
 from branded_tracker.cli_help import render_main_help, render_subcommand_help
+from branded_tracker.config import (
+    ENV_CONFIG_PATH_VAR,
+    AppConfig,
+    ConfigSource,
+    get_user_config_file,
+    get_user_data_dir,
+    load_app_config,
+    load_app_config_for_source,
+    write_global_config,
+)
 from branded_tracker.deduplicator import deduplicate_batch
 from branded_tracker.excel_repo import (
     append_transactions,
@@ -34,7 +44,6 @@ from branded_tracker.models import (
     POINTS_PER_USD,
     TWO_PLACES,
     AlertEvaluation,
-    AppConfig,
     Category,
     CutRateInfo,
     CutSummary,
@@ -45,7 +54,6 @@ from branded_tracker.models import (
     StoredTransaction,
     TransactionStatus,
     WeekOption,
-    load_app_config,
     parse_decimal_strict,
 )
 from branded_tracker.parser import ParseError, parse_raw_transactions
@@ -550,7 +558,8 @@ def _confirm_empty_or_missing_workbook(
         "[bold]Corte 1 (Pendiente)[/bold] sin historial previo, lo que puede provocar descuadres "
         "de saldo y deshabilita la detección de reversiones ([bold]Rejected (Reversión)[/bold]) "
         "y la deduplicación contra registros anteriores.\n"
-        "[dim]Sugerencia: verifique 'excel_path' en config.json o el directorio de trabajo.[/dim]"
+        "[dim]Sugerencia: verifique 'excel_path' con [cyan]branded config[/cyan] "
+        "o en su config.json.[/dim]"
     )
     console.print(Panel(warning_body, title=title, border_style=border_style))
     return prompter.ask_confirm(
@@ -1251,10 +1260,226 @@ def _run_and_render_sync_copy(config: AppConfig, console: Console) -> None:
     )
 
 
-def _render_sync_status_line(config: AppConfig, console: Console) -> None:
-    """Display discreet sync destination in 'branded estado' when configured."""
+def _format_short_config_source(source: ConfigSource) -> str:
+    labels = {
+        ConfigSource.CLI_FLAG: "--config",
+        ConfigSource.ENV_VAR: ENV_CONFIG_PATH_VAR,
+        ConfigSource.USER_GLOBAL: "config global",
+        ConfigSource.LOCAL_FALLBACK: "config local",
+        ConfigSource.DEFAULTS: "defaults",
+    }
+    return labels[source]
+
+
+def _format_config_source_label(source: ConfigSource) -> str:
+    labels = {
+        ConfigSource.CLI_FLAG: "Flag CLI (--config)",
+        ConfigSource.ENV_VAR: f"Variable de entorno ({ENV_CONFIG_PATH_VAR})",
+        ConfigSource.USER_GLOBAL: "Configuración global de usuario",
+        ConfigSource.LOCAL_FALLBACK: "Fallback local (./config.json)",
+        ConfigSource.DEFAULTS: "Valores por defecto (sin config.json)",
+    }
+    return labels[source]
+
+
+def _render_active_paths_footer(config: AppConfig, console: Console) -> None:
+    """Display discreet active workbook path and optional sync destination in 'branded estado'."""
+    source_suffix = (
+        f" (origen: {escape(_format_short_config_source(config.config_source))})"
+        if config.config_source != ConfigSource.LOCAL_FALLBACK
+        else ""
+    )
+    console.print(f"[dim]Libro activo: {escape(str(config.excel_path))}{source_suffix}[/dim]")
     if config.sync_copy_path is not None:
         console.print(f"[dim]Sync Drive: {escape(str(config.sync_copy_path))}[/dim]")
+
+
+def _describe_disk_status(path: Path | None, *, kind: str) -> str:
+    if path is None:
+        return "[dim]Deshabilitado (null)[/dim]"
+    if kind == "file":
+        if path.is_file():
+            return "[green]Existe (archivo)[/green]"
+        if path.exists():
+            return "[red]Conflicto (es directorio)[/red]"
+        return "[yellow]No existe aún[/yellow]"
+    if kind == "dir":
+        if path.is_dir():
+            return "[green]Existe (directorio)[/green]"
+        if path.exists():
+            return "[red]Conflicto (es archivo)[/red]"
+        return "[yellow]No existe (se creará al usar)[/yellow]"
+    if path.is_dir():
+        return "[green]Existe (directorio)[/green]"
+    if path.is_file():
+        return "[green]Existe (archivo)[/green]"
+    return "[yellow]No existe / sin montar[/yellow]"
+
+
+def cmd_config_show(config: AppConfig, console: Console) -> int:
+    """Execute read-only 'branded config' inspection."""
+    cfg_file_txt = (
+        escape(str(config.config_path))
+        if config.config_path is not None
+        else "[dim]Ninguno (valores por defecto)[/dim]"
+    )
+    env_txt = (
+        escape(", ".join(config.env_overrides)) if config.env_overrides else "[dim]Ninguna[/dim]"
+    )
+    source_label = escape(_format_config_source_label(config.config_source))
+    rate_pct = _format_rate_pct(config.default_commission_rate)
+    threshold_usd = _format_usd(config.alert_threshold_usd)
+    active_lines = [
+        f"Origen resuelto:          [bold cyan]{source_label}[/bold cyan]",
+        f"Archivo config.json:      [bold]{cfg_file_txt}[/bold]",
+        f"Variables BRANDED_TRACKER_*: {env_txt}",
+        (
+            f"Tasa comisión por defecto: [bold]{rate_pct}[/bold] "
+            f"| Umbral alerta: [bold]{threshold_usd} USD[/bold]"
+        ),
+        f"Editor por defecto:       [bold]{escape(config.default_editor)}[/bold]",
+    ]
+    console.print(
+        Panel(
+            "\n".join(active_lines),
+            title="Configuración Activa — branded-tracker",
+            border_style="cyan",
+        )
+    )
+
+    paths_table = Table(title="Rutas Efectivas Resueltas", border_style="blue", show_lines=True)
+    paths_table.add_column("Recurso", style="bold cyan", no_wrap=True)
+    paths_table.add_column("Ruta Efectiva", overflow="fold")
+    paths_table.add_column("Estado en Disco", no_wrap=True)
+
+    paths_table.add_row(
+        "excel_path",
+        escape(str(config.excel_path)),
+        _describe_disk_status(config.excel_path, kind="file"),
+    )
+    paths_table.add_row(
+        "backup_dir",
+        escape(str(config.backup_dir)),
+        _describe_disk_status(config.backup_dir, kind="dir"),
+    )
+    paths_table.add_row(
+        "reports_dir",
+        escape(str(config.reports_dir)),
+        _describe_disk_status(config.reports_dir, kind="dir"),
+    )
+    paths_table.add_row(
+        "sync_copy_path",
+        escape(str(config.sync_copy_path)) if config.sync_copy_path is not None else "[dim]—[/dim]",
+        _describe_disk_status(config.sync_copy_path, kind="sync"),
+    )
+    console.print(paths_table)
+
+    user_cfg_file = get_user_config_file()
+    user_data_dir = get_user_data_dir()
+    global_status = (
+        "[green]Existe[/green]"
+        if user_cfg_file.is_file()
+        else "[yellow]No creado[/yellow] (use [cyan]branded config --init[/cyan])"
+    )
+    console.print(
+        Panel(
+            f"Config global (user_config_dir): [bold]{escape(str(user_cfg_file))}[/bold] "
+            f"[{global_status}]\n"
+            f"Datos de usuario (user_data_dir): [bold]{escape(str(user_data_dir))}[/bold]",
+            title="Rutas Estándar del Sistema (platformdirs)",
+            border_style="magenta",
+        )
+    )
+    return 0
+
+
+def cmd_config_init(
+    args: argparse.Namespace,
+    console: Console,
+    prompter: _InteractivePrompter,
+) -> int:
+    """Initialize global user config.json under user_config_dir with overwrite guard."""
+    if getattr(args, "config", None) is not None:
+        console.print(
+            "[bold red]Error de argumentos:[/bold red] --init siempre inicializa la ruta "
+            "global del usuario y no puede combinarse con --config."
+        )
+        console.print(
+            "[dim]Ejecute [cyan]branded config --help[/cyan] para ver el uso válido.[/dim]"
+        )
+        return 2
+
+    raw_excel: str | None = getattr(args, "excel_path", None)
+    if raw_excel is not None and not raw_excel.strip():
+        console.print(
+            "[bold red]Error de argumentos:[/bold red] --excel-path no puede estar vacío."
+        )
+        return 2
+    raw_sync: str | None = getattr(args, "sync_copy_path", None)
+
+    target = get_user_config_file()
+    force = bool(getattr(args, "force", False))
+    if target.exists() and not force:
+        console.print(
+            Panel(
+                f"Ya existe una configuración global en:\n"
+                f"[bold cyan]{escape(str(target))}[/bold cyan]\n\n"
+                "Sobrescribirla reemplazará los valores guardados en ese archivo.",
+                title="Configuración Global Existente",
+                border_style="yellow",
+            )
+        )
+        try:
+            confirmed = prompter.ask_confirm(
+                "¿Desea sobrescribir la configuración global existente?",
+                default=False,
+            )
+        except EOFError:
+            console.print(
+                "[bold red]Error de lectura interactiva:[/bold red] No hay entrada disponible "
+                "para confirmar la sobrescritura. Use [cyan]branded config --init --force[/cyan]."
+            )
+            return 1
+        if not confirmed:
+            console.print(
+                "[yellow]Operación cancelada; la configuración global no fue modificada.[/yellow]"
+            )
+            return 0
+
+    written_path = write_global_config(
+        excel_path=raw_excel,
+        sync_copy_path=raw_sync,
+    )
+    preview = load_app_config_for_source(ConfigSource.USER_GLOBAL, written_path)
+    sync_line = (
+        escape(str(preview.sync_copy_path))
+        if preview.sync_copy_path is not None
+        else "Deshabilitado (null)"
+    )
+    console.print(
+        Panel(
+            f"Archivo creado/actualizado: [bold green]{escape(str(written_path))}[/bold green]\n"
+            f"• excel_path resuelto:     [bold]{escape(str(preview.excel_path))}[/bold]\n"
+            f"• backup_dir resuelto:     [bold]{escape(str(preview.backup_dir))}[/bold]\n"
+            f"• reports_dir resuelto:    [bold]{escape(str(preview.reports_dir))}[/bold]\n"
+            f"• sync_copy_path resuelto: [bold]{sync_line}[/bold]",
+            title="Configuración Global Inicializada",
+            border_style="green",
+        )
+    )
+
+    active_env_cfg = os.environ.get(ENV_CONFIG_PATH_VAR, "").strip()
+    if active_env_cfg:
+        console.print(
+            Panel(
+                f"La variable de entorno [bold]{ENV_CONFIG_PATH_VAR}[/bold] está definida "
+                f"([bold]{escape(active_env_cfg)}[/bold]) y tendrá mayor precedencia "
+                "que la configuración global recién creada.",
+                title="Aviso de Precedencia Activa",
+                border_style="yellow",
+            )
+        )
+    return 0
 
 
 def cmd_estado(config: AppConfig, console: Console) -> int:
@@ -1262,13 +1487,13 @@ def cmd_estado(config: AppConfig, console: Console) -> int:
     if not config.excel_path.exists():
         console.print(
             Panel(
-                f"Aún no existe el archivo {config.excel_path.name}. "
+                f"Aún no existe el archivo {escape(config.excel_path.name)}. "
                 "Ejecute [cyan]branded cargar[/cyan] para inicializarlo.",
                 title="Estado del Libro",
                 border_style="yellow",
             )
         )
-        _render_sync_status_line(config, console)
+        _render_active_paths_footer(config, console)
         return 0
 
     transactions, cut_rates = load_workbook_state(config.excel_path, config.default_commission_rate)
@@ -1342,7 +1567,7 @@ def cmd_estado(config: AppConfig, console: Console) -> int:
         )
     )
     _render_anchor_table(console, transactions)
-    _render_sync_status_line(config, console)
+    _render_active_paths_footer(config, console)
     return 0
 
 
@@ -1631,7 +1856,7 @@ def _configure_rich_parser(
 
 
 def build_arg_parser(console: Console | None = None) -> _RichArgumentParser:
-    """Build CLI argument parser with estado, cargar, diario, corte, and auditar."""
+    """Build CLI argument parser with estado, cargar, diario, corte, auditar, and config."""
     common = _RichArgumentParser(add_help=False)
     common.add_argument(
         "--config",
@@ -1769,6 +1994,36 @@ def build_arg_parser(console: Console | None = None) -> _RichArgumentParser:
         help="Saldo actual en puntos en Branded Surveys para auditar conciliación.",
     )
 
+    p_config = subparsers.add_parser(
+        "config",
+        parents=[common],
+        add_help=False,
+        help="Muestra la configuración resuelta o inicializa la configuración global (--init).",
+    )
+    _configure_rich_parser(p_config, console, "config")
+    p_config.add_argument(
+        "--init",
+        action="store_true",
+        help="Inicializa config.json en el directorio estándar global de usuario.",
+    )
+    p_config.add_argument(
+        "--excel-path",
+        type=str,
+        default=None,
+        help="Ruta personalizada para excel_path al ejecutar --init.",
+    )
+    p_config.add_argument(
+        "--sync-copy-path",
+        type=str,
+        default=None,
+        help="Ruta de sincronización externa (ej. Google Drive) al ejecutar --init.",
+    )
+    p_config.add_argument(
+        "--force",
+        action="store_true",
+        help="Sobrescribe la configuración global existente sin pedir confirmación (--init).",
+    )
+
     return parser
 
 
@@ -1793,12 +2048,39 @@ def main(
         parser.print_help()
         return 0
 
+    if (
+        args.command == "config"
+        and not args.init
+        and (args.excel_path is not None or args.sync_copy_path is not None or args.force)
+    ):
+        active_console.print(
+            "[bold red]Error de argumentos:[/bold red] --excel-path, --sync-copy-path y "
+            "--force solo pueden usarse junto con --init."
+        )
+        active_console.print(
+            "[dim]Ejecute [cyan]branded config --help[/cyan] para ver el uso válido.[/dim]"
+        )
+        return 2
+
+    if args.command == "config" and args.init:
+        prompter_init = _InteractivePrompter(active_console, custom_prompt=prompt_fn)
+        try:
+            return cmd_config_init(args, active_console, prompter_init)
+        except (OSError, ValueError) as exc:
+            active_console.print(f"[bold red]Error de configuración:[/bold red] {escape(str(exc))}")
+            return 1
+        except KeyboardInterrupt:
+            active_console.print("\n[yellow]Operación interrumpida por el usuario.[/yellow]")
+            return 130
+        finally:
+            prompter_init.close()
+
     cfg_arg: str | None = getattr(args, "config", None)
     cfg_path = Path(cfg_arg) if cfg_arg is not None else None
     try:
         config = load_app_config(cfg_path)
     except (OSError, ValueError) as exc:
-        active_console.print(f"[bold red]Error de configuración:[/bold red] {exc}")
+        active_console.print(f"[bold red]Error de configuración:[/bold red] {escape(str(exc))}")
         return 1
 
     prompter = _InteractivePrompter(active_console, custom_prompt=prompt_fn)
@@ -1813,6 +2095,8 @@ def main(
             return cmd_estado(config, active_console)
         if args.command == "auditar":
             return cmd_auditar(args, config, active_console)
+        if args.command == "config":
+            return cmd_config_show(config, active_console)
         parser.print_help()
         return 0
     except KeyboardInterrupt:

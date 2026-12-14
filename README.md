@@ -19,18 +19,55 @@ CLI en Python (gestionada con `uv`) para automatizar el registro contable, dedup
 
 ---
 
-## Instalación Rápida (Linux / Crostini)
+## Instalación Rápida (Linux / Crostini / Windows)
 
+### Desarrollo local en el repositorio
 ```bash
 uv sync
 uv run branded --help
 ```
 
+### Instalación global editable (ejecutable desde cualquier carpeta)
+```bash
+uv tool install -e .
+branded config --init
+branded config
+```
+
+> Tras instalar globalmente con `uv tool install -e .`, el comando `branded` funciona desde cualquier directorio (`cwd`) usando automáticamente las rutas estándar del sistema (`~/.config/branded-tracker/` y `~/.local/share/branded-tracker/` en Linux/Crostini, o `%APPDATA%\branded-tracker\` y `%LOCALAPPDATA%\branded-tracker\` en Windows).
+
 ---
 
-## Configuración (`config.json`)
+## Configuración Global, Precedencia y Variables de Entorno
 
-Por defecto se lee `config.json` en el directorio de trabajo (o mediante `--config <ruta>`):
+### 1. Precedencia de resolución (4 niveles)
+1. Flag CLI `--config <ruta>` (error explícito si el archivo no existe o es un directorio).
+2. Variable de entorno `BRANDED_TRACKER_CONFIG` (error explícito si apunta a una ruta inexistente).
+3. Configuración global de usuario (`platformdirs`, `appauthor=False`):
+   - **Linux / Crostini:** `~/.config/branded-tracker/config.json`
+   - **Windows:** `%APPDATA%\branded-tracker\config.json`
+4. Fallback local: `./config.json` en el directorio de trabajo actual (solo si existe); si tampoco existe, aplica valores por defecto.
+
+### 2. Regla de anclaje de rutas relativas
+- **Configuración global o valores por defecto:** Las rutas relativas (`excel_path`, `backup_dir`, `reports_dir`, `sync_copy_path`) se resuelven respecto al directorio estándar de datos del sistema (`~/.local/share/branded-tracker/` en Linux/Crostini o `%LOCALAPPDATA%\branded-tracker\` en Windows), **nunca** dentro de `~/.config/` ni respecto al `cwd`.
+- **`--config`, `BRANDED_TRACKER_CONFIG` o `./config.json` local:** Las rutas relativas se resuelven respecto a la carpeta padre de ese `config.json`.
+- Las rutas absolutas y con `~` (`expanduser()`) se respetan siempre en todos los orígenes.
+
+### 3. Inicializar e inspeccionar (`branded config`)
+```bash
+# Ver origen activo, rutas efectivas resueltas y estado en disco
+branded config
+
+# Crear configuración global estándar (protegido contra sobrescritura accidental)
+branded config --init
+
+# Preconfigurar ruta del libro y carpeta de sincronización en Google Drive
+branded config --init \
+  --excel-path ~/Branded/Control_Ganancias_Branded_Surveys.xlsx \
+  --sync-copy-path /mnt/chromeos/GoogleDrive/MyDrive/Branded
+```
+
+### 4. Estructura de `config.json` y sobrescritura `BRANDED_TRACKER_*`
 
 ```json
 {
@@ -43,6 +80,15 @@ Por defecto se lee `config.json` en el directorio de trabajo (o mediante `--conf
   "sync_copy_path": null
 }
 ```
+
+Cualquier campo operativo puede sobrescribirse temporalmente mediante variables de entorno (`BRANDED_TRACKER_* > config.json > defaults`):
+- `BRANDED_TRACKER_EXCEL_PATH`
+- `BRANDED_TRACKER_BACKUP_DIR`
+- `BRANDED_TRACKER_REPORTS_DIR`
+- `BRANDED_TRACKER_SYNC_COPY_PATH`
+- `BRANDED_TRACKER_DEFAULT_COMMISSION_RATE`
+- `BRANDED_TRACKER_ALERT_THRESHOLD_USD`
+- `BRANDED_TRACKER_DEFAULT_EDITOR`
 
 > Se respeta la variable de entorno `$VISUAL` / `$EDITOR` si está definida; en caso contrario se utiliza `default_editor` (`nano`). `reports_dir` es opcional (por defecto `reports/`).
 >
@@ -58,7 +104,7 @@ Ejecute `uv run branded --help` (o `uv run branded <subcomando> --help`) para co
 ```bash
 uv run branded estado
 ```
-Muestra el progreso del corte pendiente hacia `$100.00 USD`, su periodo (`Inicio` / `Cierre: En curso` y días transcurridos), comisión acumulada, saldo teórico en plataforma y las últimas 3 filas registradas como referencia de anclaje.
+Muestra el progreso del corte pendiente hacia `$100.00 USD`, su periodo (`Inicio` / `Cierre: En curso` y días transcurridos), comisión acumulada, saldo teórico en plataforma, las últimas 3 filas registradas como referencia de anclaje y una línea discreta con el libro `.xlsx` activo (y origen de configuración).
 
 ### 2. Cargar nuevas transacciones desde Branded Surveys
 ```bash

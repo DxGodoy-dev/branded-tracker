@@ -170,6 +170,7 @@ def test_rich_help_global_and_all_subcommands() -> None:
             "diario",
             "corte",
             "auditar",
+            "config",
             "--saldo-actual",
             "--file",
             "--saldo",
@@ -197,6 +198,14 @@ def test_rich_help_global_and_all_subcommands() -> None:
         ),
         "corte": ("branded corte", "--fecha-cierre", "--config"),
         "auditar": ("branded auditar", "--saldo-actual"),
+        "config": (
+            "branded config",
+            "--init",
+            "--excel-path",
+            "--sync-copy-path",
+            "--force",
+            "--config",
+        ),
     }
     for subcmd, markers in sub_expectations.items():
         console = Console(record=True, width=130)

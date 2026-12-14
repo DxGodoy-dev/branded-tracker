@@ -31,8 +31,11 @@ class _CommandHelpSpec:
 _GLOBAL_CONFIG_FLAG = _FlagHelp(
     flag="--config <RUTA>",
     fmt="Ruta archivo JSON",
-    default="config.json",
-    description="Ruta alternativa al archivo de configuración config.json.",
+    default="Precedencia automática (4 niveles)",
+    description=(
+        "Ruta explícita a config.json. Si se omite: BRANDED_TRACKER_CONFIG > "
+        "global de usuario > ./config.json local > defaults en user_data_dir."
+    ),
 )
 
 _GLOBAL_HELP_FLAG = _FlagHelp(
@@ -228,9 +231,67 @@ _COMMAND_SPECS: dict[str, _CommandHelpSpec] = {
             "uv run branded auditar --saldo-actual 1532",
         ),
     ),
+    "config": _CommandHelpSpec(
+        name="config",
+        summary=(
+            "Inspecciona en solo lectura la configuración y rutas efectivas resueltas, "
+            "o inicializa la configuración global estándar con --init."
+        ),
+        usage=(
+            "branded config [--init [--excel-path <RUTA>] [--sync-copy-path <RUTA>] "
+            "[--force]] [--config <RUTA>] [-h]"
+        ),
+        main_flags_summary="--init, --excel-path <RUTA>, --sync-copy-path <RUTA>, --force",
+        flags=(
+            _FlagHelp(
+                flag="--init",
+                fmt="Booleano",
+                default="False (solo lectura)",
+                description=(
+                    "Crea config.json en el directorio global estándar de usuario "
+                    "(con confirmación si ya existe)."
+                ),
+            ),
+            _FlagHelp(
+                flag="--excel-path <RUTA>",
+                fmt="Ruta .xlsx (con --init)",
+                default="Control_Ganancias_Branded_Surveys.xlsx",
+                description=(
+                    "Preconfigura excel_path en el config.json global al ejecutar --init."
+                ),
+            ),
+            _FlagHelp(
+                flag="--sync-copy-path <RUTA>",
+                fmt="Ruta o '' (con --init)",
+                default="null (deshabilitado)",
+                description=(
+                    "Preconfigura sync_copy_path (ej. carpeta Google Drive) al ejecutar --init."
+                ),
+            ),
+            _FlagHelp(
+                flag="--force",
+                fmt="Booleano (con --init)",
+                default="False (pide [s/N])",
+                description=(
+                    "Sobrescribe el config.json global existente sin solicitar confirmación."
+                ),
+            ),
+            _GLOBAL_CONFIG_FLAG,
+            _GLOBAL_HELP_FLAG,
+        ),
+        examples=(
+            "branded config",
+            "branded config --init",
+            "branded config --init --excel-path ~/Branded/Control.xlsx",
+            (
+                "branded config --init --excel-path Control.xlsx "
+                "--sync-copy-path /mnt/chromeos/GoogleDrive/MyDrive/Branded"
+            ),
+        ),
+    ),
 }
 
-_COMMAND_ORDER: tuple[str, ...] = ("estado", "cargar", "diario", "corte", "auditar")
+_COMMAND_ORDER: tuple[str, ...] = ("estado", "cargar", "diario", "corte", "auditar", "config")
 
 
 def render_main_help(console: Console) -> None:
@@ -267,16 +328,22 @@ def render_main_help(console: Console) -> None:
 
     console.print(
         Panel(
-            "• [bold]--config <RUTA>[/bold]  Ruta alternativa a config.json "
-            "(disponible en todos los subcomandos).\n"
-            "• [bold]-h, --help[/bold]      Muestra ayuda general o detallada de un "
+            "• [bold]--config <RUTA>[/bold]           Ruta explícita a config.json "
+            "(prioridad máxima, disponible en todos los subcomandos).\n"
+            "• [bold]BRANDED_TRACKER_CONFIG[/bold]    Variable de entorno con ruta alternativa "
+            "a config.json (nivel 2).\n"
+            "• [bold]BRANDED_TRACKER_*[/bold]         Sobrescribe campos individuales "
+            "(EXCEL_PATH, BACKUP_DIR, REPORTS_DIR, SYNC_COPY_PATH, etc.).\n"
+            "• [bold]-h, --help[/bold]                Muestra ayuda general o detallada de un "
             "subcomando ([cyan]branded <cmd> --help[/cyan]).",
-            title="Opciones Globales",
+            title="Opciones Globales y Variables de Entorno",
             border_style="magenta",
         )
     )
 
     examples_lines = [
+        "branded config",
+        "branded config --init",
         "uv run branded estado",
         "uv run branded cargar --file lote.txt --saldo 1532",
         "uv run branded diario --semana",
@@ -364,6 +431,28 @@ def render_subcommand_help(console: Console, command: str) -> None:
                 "• Por defecto exporta automáticamente un [bold].txt[/bold] sin secuencias ANSI "
                 "en [bold]reports_dir[/bold] (salvo [bold]--no-guardar[/bold] o 0 filas).",
                 title="Reglas de Filtrado y Exportación",
+                border_style="yellow",
+            )
+        )
+
+    if spec.name == "config":
+        console.print(
+            Panel(
+                "• [bold]Precedencia de archivo (4 niveles):[/bold] [cyan]--config[/cyan] > "
+                "[cyan]BRANDED_TRACKER_CONFIG[/cyan] > config global ([bold]platformdirs[/bold]) "
+                "> [bold]./config.json[/bold] local > valores por defecto.\n"
+                "• [bold]Anclaje de rutas relativas:[/bold] En config global o defaults, las "
+                "rutas relativas se anclan a [bold]user_data_dir[/bold] (nunca dentro de "
+                "~/.config ni dependiendo del cwd). Con --config, BRANDED_TRACKER_CONFIG o "
+                "./config.json local, se anclan al directorio del config.json activo.\n"
+                "• [bold]Sobrescritura por entorno:[/bold] Las variables "
+                "[cyan]BRANDED_TRACKER_EXCEL_PATH[/cyan], [cyan]BRANDED_TRACKER_BACKUP_DIR[/cyan], "
+                "[cyan]BRANDED_TRACKER_REPORTS_DIR[/cyan], "
+                "[cyan]BRANDED_TRACKER_SYNC_COPY_PATH[/cyan], "
+                "[cyan]BRANDED_TRACKER_DEFAULT_COMMISSION_RATE[/cyan], "
+                "[cyan]BRANDED_TRACKER_ALERT_THRESHOLD_USD[/cyan] y "
+                "[cyan]BRANDED_TRACKER_DEFAULT_EDITOR[/cyan] prevalecen sobre el JSON activo.",
+                title="Precedencia y Anclaje de Rutas — branded config",
                 border_style="yellow",
             )
         )

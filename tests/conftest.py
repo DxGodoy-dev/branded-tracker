@@ -2,12 +2,47 @@
 
 from __future__ import annotations
 
+import os
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
 import openpyxl
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _isolate_config_environment(
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Isolate BRANDED_TRACKER_* env vars and platformdirs paths per test."""
+    for env_key in list(os.environ):
+        if env_key.upper().startswith("BRANDED_TRACKER_"):
+            monkeypatch.delenv(env_key, raising=False)
+
+    xdg_root = tmp_path_factory.mktemp("branded_xdg")
+    isolated_config_dir = xdg_root / "config" / "branded-tracker"
+    isolated_data_dir = xdg_root / "data" / "branded-tracker"
+
+    def _fake_user_config_path(
+        appname: str | None = None,
+        appauthor: str | bool | None = None,
+    ) -> Path:
+        assert appname == "branded-tracker"
+        assert appauthor is False
+        return isolated_config_dir
+
+    def _fake_user_data_path(
+        appname: str | None = None,
+        appauthor: str | bool | None = None,
+    ) -> Path:
+        assert appname == "branded-tracker"
+        assert appauthor is False
+        return isolated_data_dir
+
+    monkeypatch.setattr("branded_tracker.config.user_config_path", _fake_user_config_path)
+    monkeypatch.setattr("branded_tracker.config.user_data_path", _fake_user_data_path)
 
 
 @pytest.fixture

@@ -2,12 +2,39 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, replace
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from enum import StrEnum
 from pathlib import Path
+
+from branded_tracker.config import (
+    DEFAULT_ALERT_THRESHOLD_USD as DEFAULT_ALERT_THRESHOLD_USD,
+)
+from branded_tracker.config import (
+    DEFAULT_BACKUP_DIRNAME as DEFAULT_BACKUP_DIRNAME,
+)
+from branded_tracker.config import (
+    DEFAULT_EDITOR as DEFAULT_EDITOR,
+)
+from branded_tracker.config import (
+    DEFAULT_EXCEL_FILENAME as DEFAULT_EXCEL_FILENAME,
+)
+from branded_tracker.config import (
+    DEFAULT_NEW_CUT_RATE as DEFAULT_NEW_CUT_RATE,
+)
+from branded_tracker.config import (
+    DEFAULT_REPORTS_DIRNAME as DEFAULT_REPORTS_DIRNAME,
+)
+from branded_tracker.config import (
+    AppConfig as AppConfig,
+)
+from branded_tracker.config import (
+    ConfigSource as ConfigSource,
+)
+from branded_tracker.config import (
+    load_app_config as load_app_config,
+)
 
 POINTS_PER_USD = Decimal("100")
 TWO_PLACES = Decimal("0.01")
@@ -15,12 +42,6 @@ THREE_PLACES = Decimal("0.001")
 FOUR_PLACES = Decimal("0.0001")
 
 LEGACY_CUT_RATE = Decimal("0.50")
-DEFAULT_NEW_CUT_RATE = Decimal("0.55")
-DEFAULT_ALERT_THRESHOLD_USD = Decimal("100.00")
-DEFAULT_EDITOR = "nano"
-DEFAULT_EXCEL_FILENAME = "Control_Ganancias_Branded_Surveys.xlsx"
-DEFAULT_BACKUP_DIRNAME = ".backups"
-DEFAULT_REPORTS_DIRNAME = "reports"
 
 
 class TransactionStatus(StrEnum):
@@ -104,104 +125,6 @@ def normalize_base_status(estado: TransactionStatus) -> str:
 def normalize_details_text(detalles: str) -> str:
     """Collapse repeated whitespace in transaction details."""
     return " ".join(detalles.split())
-
-
-@dataclass(frozen=True, slots=True)
-class AppConfig:
-    """External application configuration loaded from config.json."""
-
-    excel_path: Path
-    backup_dir: Path
-    default_commission_rate: Decimal = DEFAULT_NEW_CUT_RATE
-    alert_threshold_usd: Decimal = DEFAULT_ALERT_THRESHOLD_USD
-    default_editor: str = DEFAULT_EDITOR
-    reports_dir: Path = Path(DEFAULT_REPORTS_DIRNAME)
-    sync_copy_path: Path | None = None
-
-
-def load_app_config(config_path: Path | None = None) -> AppConfig:
-    """Load AppConfig from JSON without ever instantiating float values."""
-    effective_path = config_path if config_path is not None else Path("config.json")
-    if not effective_path.exists():
-        if config_path is not None:
-            msg = f"Archivo de configuración no encontrado: {config_path}"
-            raise FileNotFoundError(msg)
-        base_dir = Path.cwd()
-        return AppConfig(
-            excel_path=base_dir / DEFAULT_EXCEL_FILENAME,
-            backup_dir=base_dir / DEFAULT_BACKUP_DIRNAME,
-            reports_dir=base_dir / DEFAULT_REPORTS_DIRNAME,
-            sync_copy_path=None,
-        )
-
-    base_dir = effective_path.resolve().parent
-    raw_content = effective_path.read_text(encoding="utf-8")
-    loaded: object = json.loads(raw_content, parse_float=Decimal, parse_int=int)
-    if not isinstance(loaded, dict):
-        msg = f"El archivo {effective_path} debe contener un objeto JSON."
-        raise ValueError(msg)
-
-    raw_excel = str(loaded.get("excel_path", DEFAULT_EXCEL_FILENAME))
-    raw_backup = str(loaded.get("backup_dir", DEFAULT_BACKUP_DIRNAME))
-    raw_reports_val = loaded.get("reports_dir", DEFAULT_REPORTS_DIRNAME)
-    raw_reports = (
-        str(raw_reports_val).strip() if raw_reports_val is not None else ""
-    ) or DEFAULT_REPORTS_DIRNAME
-    excel_p = Path(raw_excel)
-    backup_p = Path(raw_backup)
-    reports_p = Path(raw_reports)
-    if not excel_p.is_absolute():
-        excel_p = base_dir / excel_p
-    if not backup_p.is_absolute():
-        backup_p = base_dir / backup_p
-    if not reports_p.is_absolute():
-        reports_p = base_dir / reports_p
-
-    raw_rate = loaded.get("default_commission_rate", DEFAULT_NEW_CUT_RATE)
-    if not isinstance(raw_rate, (str, int, Decimal)) or isinstance(raw_rate, bool):
-        msg = "default_commission_rate inválido en config.json."
-        raise ValueError(msg)
-    rate = parse_decimal_strict(raw_rate)
-    if rate <= Decimal("0") or rate > Decimal("1"):
-        msg = f"default_commission_rate fuera de rango (0, 1]: {rate}"
-        raise ValueError(msg)
-
-    raw_threshold = loaded.get("alert_threshold_usd", DEFAULT_ALERT_THRESHOLD_USD)
-    if not isinstance(raw_threshold, (str, int, Decimal)) or isinstance(raw_threshold, bool):
-        msg = "alert_threshold_usd inválido en config.json."
-        raise ValueError(msg)
-    threshold = parse_decimal_strict(raw_threshold).quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
-    if threshold <= Decimal("0"):
-        msg = f"alert_threshold_usd debe ser mayor que cero: {threshold}"
-        raise ValueError(msg)
-
-    raw_editor = str(loaded.get("default_editor", DEFAULT_EDITOR)).strip() or DEFAULT_EDITOR
-
-    raw_sync = loaded.get("sync_copy_path")
-    sync_p: Path | None
-    if raw_sync is None:
-        sync_p = None
-    elif not isinstance(raw_sync, str):
-        msg = "sync_copy_path inválido en config.json: debe ser una ruta de texto o null."
-        raise ValueError(msg)
-    else:
-        cleaned_sync = raw_sync.strip()
-        if not cleaned_sync:
-            sync_p = None
-        else:
-            sync_p = Path(cleaned_sync).expanduser()
-            if not sync_p.is_absolute():
-                sync_p = base_dir / sync_p
-
-    return AppConfig(
-        excel_path=excel_p,
-        backup_dir=backup_p,
-        default_commission_rate=rate,
-        alert_threshold_usd=threshold,
-        default_editor=raw_editor,
-        reports_dir=reports_p,
-        sync_copy_path=sync_p,
-    )
 
 
 @dataclass(frozen=True, slots=True)
