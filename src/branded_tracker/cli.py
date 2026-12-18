@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import argparse
+import contextlib
+import io
 import os
 import re
 import shlex
@@ -11,17 +12,19 @@ import sys
 import tempfile
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
-from typing import NoReturn, TextIO
+from typing import Annotated, TextIO
 
+import typer
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
-from branded_tracker.cli_help import render_main_help, render_subcommand_help
 from branded_tracker.config import (
     ENV_CONFIG_PATH_VAR,
     AppConfig,
@@ -78,7 +81,6 @@ from branded_tracker.rules import (
 
 PromptFunc = Callable[[str], str]
 _STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_INTERACTIVE_WEEK_SENTINEL = "__INTERACTIVE__"
 
 
 def _current_date() -> date:
@@ -716,7 +718,9 @@ def _render_balance_check(
 
 
 def cmd_cargar(
-    args: argparse.Namespace,
+    *,
+    file: str | None,
+    saldo: int | None,
     config: AppConfig,
     console: Console,
     prompter: _InteractivePrompter,
@@ -738,8 +742,8 @@ def cmd_cargar(
         return 0
     _render_anchor_table(console, existing_txs)
 
-    if args.file is not None:
-        file_path = Path(args.file)
+    if file is not None:
+        file_path = Path(file)
         if not file_path.exists():
             console.print(f"[bold red]Error:[/bold red] Archivo no encontrado: {file_path}")
             return 1
@@ -820,8 +824,8 @@ def cmd_cargar(
         if existing_txs:
             summaries = summarize_cuts(existing_txs, cut_rates)
             conciliation = compute_conciliation(summaries)
-            if args.saldo is not None:
-                _render_balance_check(console, conciliation.saldo_teorico_pts, int(args.saldo))
+            if saldo is not None:
+                _render_balance_check(console, conciliation.saldo_teorico_pts, int(saldo))
             pending_summaries = [s for s in summaries if "Pendiente" in s.corte]
             if pending_summaries:
                 pending_sum = pending_summaries[-1]
@@ -920,8 +924,8 @@ def cmd_cargar(
     summaries = summarize_cuts(final_txs, final_cuts)
     conciliation = compute_conciliation(summaries)
 
-    if args.saldo is not None:
-        _render_balance_check(console, conciliation.saldo_teorico_pts, int(args.saldo))
+    if saldo is not None:
+        _render_balance_check(console, conciliation.saldo_teorico_pts, int(saldo))
     else:
         try:
             entered_saldo = prompter.ask_optional_int(
@@ -1082,17 +1086,17 @@ def _render_corte_breakdown(
 
 
 def cmd_corte(
-    args: argparse.Namespace,
+    *,
+    fecha_cierre: str | None,
     config: AppConfig,
     console: Console,
     prompter: _InteractivePrompter,
 ) -> int:
     """Execute 'branded corte' settlement workflow."""
-    raw_close_arg: str | None = getattr(args, "fecha_cierre", None)
     manual_close_date: date | None = None
-    if raw_close_arg is not None:
+    if fecha_cierre is not None:
         try:
-            manual_close_date = _parse_strict_iso_date(raw_close_arg)
+            manual_close_date = _parse_strict_iso_date(fecha_cierre)
         except ValueError as exc:
             console.print(f"[bold red]Fecha de cierre inválida:[/bold red] {exc}")
             console.print(
@@ -1394,12 +1398,16 @@ def cmd_config_show(config: AppConfig, console: Console) -> int:
 
 
 def cmd_config_init(
-    args: argparse.Namespace,
+    *,
+    config_arg: str | None,
+    excel_path: str | None,
+    sync_copy_path: str | None,
+    force: bool,
     console: Console,
     prompter: _InteractivePrompter,
 ) -> int:
     """Initialize global user config.json under user_config_dir with overwrite guard."""
-    if getattr(args, "config", None) is not None:
+    if config_arg is not None:
         console.print(
             "[bold red]Error de argumentos:[/bold red] --init siempre inicializa la ruta "
             "global del usuario y no puede combinarse con --config."
@@ -1409,16 +1417,13 @@ def cmd_config_init(
         )
         return 2
 
-    raw_excel: str | None = getattr(args, "excel_path", None)
-    if raw_excel is not None and not raw_excel.strip():
+    if excel_path is not None and not excel_path.strip():
         console.print(
             "[bold red]Error de argumentos:[/bold red] --excel-path no puede estar vacío."
         )
         return 2
-    raw_sync: str | None = getattr(args, "sync_copy_path", None)
 
     target = get_user_config_file()
-    force = bool(getattr(args, "force", False))
     if target.exists() and not force:
         console.print(
             Panel(
@@ -1447,8 +1452,8 @@ def cmd_config_init(
             return 0
 
     written_path = write_global_config(
-        excel_path=raw_excel,
-        sync_copy_path=raw_sync,
+        excel_path=excel_path,
+        sync_copy_path=sync_copy_path,
     )
     preview = load_app_config_for_source(ConfigSource.USER_GLOBAL, written_path)
     sync_line = (
@@ -1571,13 +1576,18 @@ def cmd_estado(config: AppConfig, console: Console) -> int:
     return 0
 
 
-def cmd_auditar(args: argparse.Namespace, config: AppConfig, console: Console) -> int:
+def cmd_auditar(
+    *,
+    saldo_actual: int | None,
+    config: AppConfig,
+    console: Console,
+) -> int:
     """Execute read-only 'branded auditar' validation."""
     if not config.excel_path.exists():
         console.print(f"[bold red]Error:[/bold red] No existe el archivo {config.excel_path}.")
         return 1
 
-    platform_pts: int | None = int(args.saldo_actual) if args.saldo_actual is not None else None
+    platform_pts: int | None = int(saldo_actual) if saldo_actual is not None else None
     report = audit_workbook(
         config.excel_path,
         config.default_commission_rate,
@@ -1697,12 +1707,38 @@ def _select_week_interactively(
 
 
 def cmd_diario(
-    args: argparse.Namespace,
+    *,
+    dia: str | None,
+    semana: str | None,
+    elegir_semana: bool,
+    mes: str | None,
+    desde: str | None,
+    hasta: str | None,
+    todo: bool,
+    incluir_vacios: bool,
+    no_guardar: bool,
     config: AppConfig,
     console: Console,
     prompter: _InteractivePrompter | None = None,
 ) -> int:
     """Execute read-only 'branded diario' operational daily worker report."""
+    try:
+        validate_exclusive_date_filters(
+            dia=dia,
+            semana=semana,
+            elegir_semana=elegir_semana,
+            mes=mes,
+            desde=desde,
+            hasta=hasta,
+            todo=todo,
+        )
+    except ValueError as exc:
+        console.print(f"[bold red]Filtro inválido:[/bold red] {exc}")
+        console.print(
+            "[dim]Consulte [cyan]branded diario --help[/cyan] para ver formatos válidos.[/dim]"
+        )
+        return 2
+
     if not config.excel_path.exists():
         console.print(
             Panel(
@@ -1716,25 +1752,9 @@ def cmd_diario(
 
     transactions, cut_rates = load_workbook_state(config.excel_path, config.default_commission_rate)
     today = _current_date()
-    effective_semana: str | None = args.semana
+    effective_semana: str | None = semana
 
-    if effective_semana == _INTERACTIVE_WEEK_SENTINEL:
-        try:
-            validate_exclusive_date_filters(
-                dia=args.dia,
-                semana=effective_semana,
-                mes=args.mes,
-                desde=args.desde,
-                hasta=args.hasta,
-                todo=bool(args.todo),
-            )
-        except ValueError as exc:
-            console.print(f"[bold red]Filtro inválido:[/bold red] {exc}")
-            console.print(
-                "[dim]Consulte [cyan]branded diario --help[/cyan] para ver formatos válidos.[/dim]"
-            )
-            return 2
-
+    if elegir_semana:
         week_options = list_available_weeks(transactions, reference_date=today)
         if not week_options:
             console.print(
@@ -1763,13 +1783,14 @@ def cmd_diario(
 
     try:
         filter_spec = resolve_date_filter(
-            dia=args.dia,
+            dia=dia,
             semana=effective_semana,
-            mes=args.mes,
-            desde=args.desde,
-            hasta=args.hasta,
-            todo=bool(args.todo),
-            include_empty_days=bool(args.incluir_vacios),
+            elegir_semana=False,
+            mes=mes,
+            desde=desde,
+            hasta=hasta,
+            todo=todo,
+            include_empty_days=incluir_vacios,
             cut_rates=cut_rates,
             reference_date=today,
         )
@@ -1784,7 +1805,7 @@ def cmd_diario(
     render_daily_report(console, report)
 
     if report.rows:
-        if args.no_guardar:
+        if no_guardar:
             console.print(
                 "[dim]Vista solo en pantalla (--no-guardar); no se generó archivo .txt.[/dim]"
             )
@@ -1801,230 +1822,541 @@ def cmd_diario(
     return 0
 
 
-class _RichHelpAction(argparse.Action):
-    """Argparse action that delegates -h/--help rendering to Rich and exits 0."""
+@dataclass(slots=True)
+class _CliRuntime:
+    """Shared per-invocation runtime state for Typer commands and test injection."""
 
-    def __call__(
-        self,
-        parser: argparse.ArgumentParser,
-        namespace: argparse.Namespace,
-        values: object,
-        option_string: str | None = None,
-    ) -> None:
-        parser.print_help()
-        parser.exit(0)
+    console: Console
+    prompt_fn: PromptFunc | None = None
+    stdin_text: str | None = None
+    config_arg: str | None = None
+    capture_help_to_console: bool = False
 
 
-class _RichArgumentParser(argparse.ArgumentParser):
-    """ArgumentParser subclass rendering Rich help and formatted errors."""
+def _get_runtime(ctx: typer.Context) -> _CliRuntime:
+    if isinstance(ctx.obj, _CliRuntime):
+        return ctx.obj
+    runtime = _CliRuntime(console=Console())
+    ctx.obj = runtime
+    return runtime
 
-    rich_console: Console | None = None
-    rich_command: str | None = None
 
-    def print_help(self, file: object = None) -> None:
-        active_console = self.rich_console if self.rich_console is not None else Console()
-        if self.rich_command is not None:
-            render_subcommand_help(active_console, self.rich_command)
+def _emit_help(ctx: typer.Context) -> None:
+    """Render Typer Rich help respecting injected Console width during tests."""
+    runtime = _get_runtime(ctx)
+    if not runtime.capture_help_to_console:
+        typer.echo(ctx.get_help(), color=ctx.color)
+        return
+
+    buf = io.StringIO()
+    prev_columns = os.environ.get("COLUMNS")
+    prev_max_width = ctx.max_content_width
+    os.environ["COLUMNS"] = str(max(80, runtime.console.width + 1))
+    ctx.max_content_width = runtime.console.width
+    try:
+        with contextlib.redirect_stdout(buf):
+            typer.echo(ctx.get_help(), color=ctx.color)
+    finally:
+        ctx.max_content_width = prev_max_width
+        if prev_columns is None:
+            os.environ.pop("COLUMNS", None)
         else:
-            render_main_help(active_console)
+            os.environ["COLUMNS"] = prev_columns
 
-    def error(self, message: str) -> NoReturn:
-        active_console = self.rich_console if self.rich_console is not None else Console()
-        active_console.print(f"[bold red]Error de argumentos:[/bold red] {message}")
-        hint_cmd = f"branded {self.rich_command} --help" if self.rich_command else "branded --help"
-        active_console.print(
-            f"[dim]Ejecute [cyan]{hint_cmd}[/cyan] para ver opciones y ejemplos.[/dim]"
-        )
-        self.exit(2)
+    rendered = buf.getvalue()
+    if rendered:
+        runtime.console.print(Text.from_ansi(rendered), end="")
 
 
-def _configure_rich_parser(
-    parser: argparse.ArgumentParser,
-    console: Console | None,
-    command: str | None,
-) -> None:
-    if isinstance(parser, _RichArgumentParser):
-        parser.rich_console = console
-        parser.rich_command = command
-    parser.add_argument(
-        "-h",
-        "--help",
-        action=_RichHelpAction,
-        nargs=0,
-        help="Muestra esta ayuda detallada y sale.",
-    )
+def _help_callback(ctx: typer.Context, value: bool) -> None:
+    if not value or ctx.resilient_parsing:
+        return
+    _emit_help(ctx)
+    raise typer.Exit(code=0)
 
 
-def build_arg_parser(console: Console | None = None) -> _RichArgumentParser:
-    """Build CLI argument parser with estado, cargar, diario, corte, auditar, and config."""
-    common = _RichArgumentParser(add_help=False)
-    common.add_argument(
+ConfigFlag = Annotated[
+    str | None,
+    typer.Option(
         "--config",
-        type=str,
-        default=None,
-        help="Ruta opcional al archivo config.json.",
-    )
-
-    parser = _RichArgumentParser(
-        prog="branded",
-        add_help=False,
-        parents=[common],
-    )
-    _configure_rich_parser(parser, console, None)
-    subparsers = parser.add_subparsers(
-        dest="command",
-        required=False,
-        parser_class=_RichArgumentParser,
-    )
-
-    p_estado = subparsers.add_parser(
-        "estado",
-        parents=[common],
-        add_help=False,
-        help="Vista rápida de solo lectura (progreso hacia $100, saldo teórico y últimas 3 filas).",
-    )
-    _configure_rich_parser(p_estado, console, "estado")
-
-    p_cargar = subparsers.add_parser(
-        "cargar",
-        parents=[common],
-        add_help=False,
-        help="Carga y deduplica transacciones desde nano/$EDITOR, archivo o stdin.",
-    )
-    _configure_rich_parser(p_cargar, console, "cargar")
-    p_cargar.add_argument(
-        "--file",
-        type=str,
-        default=None,
-        help="Ruta de archivo de texto con registros copiados desde Branded Surveys.",
-    )
-    p_cargar.add_argument(
-        "--saldo",
-        type=int,
-        default=None,
-        help="Saldo visible actual en puntos en Branded Surveys para verificar cuadre.",
-    )
-
-    p_diario = subparsers.add_parser(
-        "diario",
-        parents=[common],
-        add_help=False,
-        help="Reporte diario operativo (solo base trabajador) en terminal Rich y .txt.",
-    )
-    _configure_rich_parser(p_diario, console, "diario")
-    p_diario.add_argument(
-        "--dia",
-        type=str,
-        default=None,
-        help="Fecha específica: YYYY-MM-DD, 'hoy' o 'ayer'.",
-    )
-    p_diario.add_argument(
-        "--semana",
-        nargs="?",
-        const=_INTERACTIVE_WEEK_SENTINEL,
-        default=None,
-        type=str,
+        "-c",
         help=(
-            "Semana ISO (Lun-Dom): sin valor abre menú interactivo; "
-            "o 0, -1, -2..., YYYY-Www, 'actual', 'anterior', YYYY-MM-DD."
+            "Ruta explícita a config.json (precedencia máxima: --config > "
+            "BRANDED_TRACKER_CONFIG > config global > ./config.json > defaults)."
         ),
-    )
-    p_diario.add_argument(
-        "--mes",
-        type=str,
-        default=None,
-        help="Mes calendario: YYYY-MM, 'actual' o 'anterior'.",
-    )
-    p_diario.add_argument(
-        "--desde",
-        type=str,
-        default=None,
-        help="Fecha inicial inclusiva (YYYY-MM-DD, 'hoy' o 'ayer').",
-    )
-    p_diario.add_argument(
-        "--hasta",
-        type=str,
-        default=None,
-        help="Fecha final inclusiva (YYYY-MM-DD, 'hoy' o 'ayer').",
-    )
-    p_diario.add_argument(
-        "--todo",
-        action="store_true",
-        help="Incluir todo el historial de base trabajador sin filtrar por corte.",
-    )
-    p_diario.add_argument(
-        "--incluir-vacios",
-        action="store_true",
-        help="Incluir días calendario sin actividad (0 pts) cuando se usan filtros explícitos.",
-    )
-    p_diario.add_argument(
-        "--no-guardar",
-        action="store_true",
-        help="Mostrar reporte solo en pantalla sin generar archivo .txt.",
-    )
+        rich_help_panel="Opciones Globales",
+    ),
+]
 
-    p_corte = subparsers.add_parser(
-        "corte",
-        parents=[common],
-        add_help=False,
-        help="Liquida el corte pendiente, registra el pago real y habilita el siguiente corte.",
-    )
-    _configure_rich_parser(p_corte, console, "corte")
-    p_corte.add_argument(
-        "--fecha-cierre",
-        type=str,
-        default=None,
-        help=(
-            "Fecha de cierre manual en formato YYYY-MM-DD "
-            "(por defecto usa la última transacción del corte)."
+HelpFlag = Annotated[
+    bool,
+    typer.Option(
+        "--help",
+        "-h",
+        is_eager=True,
+        callback=_help_callback,
+        help="Muestra esta ayuda detallada y sale.",
+        rich_help_panel="Opciones Globales",
+    ),
+]
+
+
+def _resolve_effective_config_arg(ctx: typer.Context, subcommand_config: str | None) -> str | None:
+    runtime = _get_runtime(ctx)
+    root_config = runtime.config_arg
+    if (
+        root_config is not None
+        and subcommand_config is not None
+        and root_config != subcommand_config
+    ):
+        msg = (
+            "No especifique valores distintos para --config antes y después del subcomando "
+            f"({root_config!r} vs {subcommand_config!r})."
+        )
+        raise typer.BadParameter(msg, param_hint="'--config'")
+    return subcommand_config if subcommand_config is not None else root_config
+
+
+def _load_config_or_exit(console: Console, config_arg: str | None) -> AppConfig:
+    cfg_path = Path(config_arg) if config_arg is not None else None
+    try:
+        return load_app_config(cfg_path)
+    except (OSError, ValueError) as exc:
+        console.print(f"[bold red]Error de configuración:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+
+def _exit_if_nonzero(code: int) -> None:
+    if code != 0:
+        raise typer.Exit(code=code)
+
+
+app = typer.Typer(
+    name="branded",
+    help=(
+        "[bold cyan]branded-tracker[/bold cyan] — CLI contable local para "
+        "[bold]Branded Surveys[/bold].\n\n"
+        "Libro [bold].xlsx[/bold] 100% compatible con Google Sheets (sin APIs externas), "
+        "deduplicación determinística en 2 capas, protección de tasas (50% / 55%) "
+        "y precisión exacta en [bold]Decimal[/bold]."
+    ),
+    epilog=(
+        "[bold]Variables de entorno:[/bold] "
+        "[cyan]BRANDED_TRACKER_CONFIG[/cyan] (ruta a config.json) y "
+        "[cyan]BRANDED_TRACKER_*[/cyan] (EXCEL_PATH, BACKUP_DIR, REPORTS_DIR, "
+        "SYNC_COPY_PATH, DEFAULT_COMMISSION_RATE, ALERT_THRESHOLD_USD, DEFAULT_EDITOR).\n\n"
+        "[bold]Ejemplos Prácticos:[/bold]\n"
+        "  [cyan]branded config[/cyan]\n"
+        "  [cyan]branded config --init[/cyan]\n"
+        "  [cyan]uv run branded estado[/cyan]\n"
+        "  [cyan]uv run branded cargar --file lote.txt --saldo 1532[/cyan]\n"
+        "  [cyan]uv run branded diario --elegir-semana[/cyan]\n"
+        "  [cyan]uv run branded diario --semana -1[/cyan]\n"
+        "  [cyan]uv run branded corte[/cyan]\n"
+        "  [cyan]uv run branded auditar --saldo-actual 1532[/cyan]"
+    ),
+    rich_markup_mode="rich",
+    no_args_is_help=False,
+    add_completion=False,
+    context_settings={"help_option_names": []},
+)
+
+
+@app.callback(invoke_without_command=True)
+def root_callback(
+    ctx: typer.Context,
+    config: ConfigFlag = None,
+    help_: HelpFlag = False,
+) -> None:
+    """CLI contable local para Branded Surveys."""
+    _ = help_
+    runtime = _get_runtime(ctx)
+    runtime.config_arg = config
+    if ctx.invoked_subcommand is None:
+        _emit_help(ctx)
+        raise typer.Exit(code=0)
+
+
+@app.command(
+    "estado",
+    help=(
+        "Vista rápida de solo lectura: progreso del corte pendiente hacia $100.00 USD, "
+        "fecha de inicio/cierre (días transcurridos), saldo teórico y últimas 3 filas."
+    ),
+    epilog=(
+        "[bold]Ejemplos Prácticos:[/bold]\n"
+        "  [cyan]uv run branded estado[/cyan]\n"
+        "  [cyan]uv run branded estado --config config.json[/cyan]"
+    ),
+)
+def estado_command(
+    ctx: typer.Context,
+    config: ConfigFlag = None,
+    help_: HelpFlag = False,
+) -> None:
+    """Execute read-only 'branded estado' command."""
+    _ = help_
+    runtime = _get_runtime(ctx)
+    cfg_arg = _resolve_effective_config_arg(ctx, config)
+    app_config = _load_config_or_exit(runtime.console, cfg_arg)
+    _exit_if_nonzero(cmd_estado(app_config, runtime.console))
+
+
+@app.command(
+    "cargar",
+    help=(
+        "Carga y deduplica transacciones en 2 capas desde nano/$EDITOR, archivo o stdin, "
+        "con clasificación automática de rechazos (con aviso), gap warning y alertas de meta."
+    ),
+    epilog=(
+        "[bold]Ejemplos Prácticos:[/bold]\n"
+        "  [cyan]uv run branded cargar[/cyan]\n"
+        "  [cyan]uv run branded cargar --file lote.txt --saldo 1532[/cyan]\n"
+        "  [cyan]cat lote.txt | uv run branded cargar --saldo 1532[/cyan]"
+    ),
+)
+def cargar_command(
+    ctx: typer.Context,
+    file: Annotated[
+        str | None,
+        typer.Option(
+            "--file",
+            help="Lee transacciones desde un archivo de texto en lugar de abrir $EDITOR.",
+            rich_help_panel="Origen y Conciliación",
         ),
+    ] = None,
+    saldo: Annotated[
+        int | None,
+        typer.Option(
+            "--saldo",
+            min=0,
+            help="Saldo visible actual en puntos en Branded Surveys para verificar cuadre.",
+            rich_help_panel="Origen y Conciliación",
+        ),
+    ] = None,
+    config: ConfigFlag = None,
+    help_: HelpFlag = False,
+) -> None:
+    """Execute 'branded cargar' command."""
+    _ = help_
+    runtime = _get_runtime(ctx)
+    cfg_arg = _resolve_effective_config_arg(ctx, config)
+    app_config = _load_config_or_exit(runtime.console, cfg_arg)
+    prompter = _InteractivePrompter(runtime.console, custom_prompt=runtime.prompt_fn)
+    try:
+        rc = cmd_cargar(
+            file=file,
+            saldo=saldo,
+            config=app_config,
+            console=runtime.console,
+            prompter=prompter,
+            stdin_text=runtime.stdin_text,
+        )
+    finally:
+        prompter.close()
+    _exit_if_nonzero(rc)
+
+
+@app.command(
+    "diario",
+    help=(
+        "Reporte operativo de producción diaria del trabajador (línea continua en corte pendiente; "
+        "excluye retiros, bonos y rechazadas sin crédito) en terminal Rich y .txt."
+    ),
+    epilog=(
+        "[bold]Reglas:[/bold] Los filtros [cyan]--dia[/cyan], [cyan]--semana[/cyan], "
+        "[cyan]--elegir-semana[/cyan], [cyan]--mes[/cyan], [cyan]--desde/--hasta[/cyan] y "
+        "[cyan]--todo[/cyan] son mutuamente excluyentes.\n\n"
+        "[bold]Ejemplos Prácticos:[/bold]\n"
+        "  [cyan]uv run branded diario[/cyan]\n"
+        "  [cyan]uv run branded diario --elegir-semana[/cyan]\n"
+        "  [cyan]uv run branded diario --semana -1[/cyan]\n"
+        "  [cyan]uv run branded diario --dia ayer[/cyan]\n"
+        "  [cyan]uv run branded diario --semana 2026-W49 --incluir-vacios[/cyan]\n"
+        "  [cyan]uv run branded diario --mes actual --no-guardar[/cyan]"
+    ),
+)
+def diario_command(
+    ctx: typer.Context,
+    dia: Annotated[
+        str | None,
+        typer.Option(
+            "--dia",
+            help="Fecha específica: YYYY-MM-DD, 'hoy' o 'ayer'.",
+            rich_help_panel="Filtros de Fecha (Excluyentes)",
+        ),
+    ] = None,
+    semana: Annotated[
+        str | None,
+        typer.Option(
+            "--semana",
+            help="Semana ISO (Lun-Dom): 0, -1, -2..., YYYY-Www, 'actual', 'anterior' o YYYY-MM-DD.",
+            rich_help_panel="Filtros de Fecha (Excluyentes)",
+        ),
+    ] = None,
+    elegir_semana: Annotated[
+        bool,
+        typer.Option(
+            "--elegir-semana",
+            "-S",
+            help="Abre el menú interactivo numerado para elegir una semana ISO.",
+            rich_help_panel="Filtros de Fecha (Excluyentes)",
+        ),
+    ] = False,
+    mes: Annotated[
+        str | None,
+        typer.Option(
+            "--mes",
+            help="Mes calendario completo: YYYY-MM, 'actual' o 'anterior'.",
+            rich_help_panel="Filtros de Fecha (Excluyentes)",
+        ),
+    ] = None,
+    desde: Annotated[
+        str | None,
+        typer.Option(
+            "--desde",
+            help="Fecha inicial inclusiva del rango (YYYY-MM-DD, 'hoy' o 'ayer').",
+            rich_help_panel="Filtros de Fecha (Excluyentes)",
+        ),
+    ] = None,
+    hasta: Annotated[
+        str | None,
+        typer.Option(
+            "--hasta",
+            help="Fecha final inclusiva del rango (YYYY-MM-DD, 'hoy' o 'ayer').",
+            rich_help_panel="Filtros de Fecha (Excluyentes)",
+        ),
+    ] = None,
+    todo: Annotated[
+        bool,
+        typer.Option(
+            "--todo",
+            help="Muestra todo el historial de base trabajador sin filtrar por corte.",
+            rich_help_panel="Filtros de Fecha (Excluyentes)",
+        ),
+    ] = False,
+    incluir_vacios: Annotated[
+        bool,
+        typer.Option(
+            "--incluir-vacios",
+            help="Incluye días calendario sin actividad (0 pts) al usar filtros explícitos.",
+            rich_help_panel="Formato y Exportación",
+        ),
+    ] = False,
+    no_guardar: Annotated[
+        bool,
+        typer.Option(
+            "--no-guardar",
+            help="Muestra el reporte únicamente en pantalla sin generar archivo .txt.",
+            rich_help_panel="Formato y Exportación",
+        ),
+    ] = False,
+    config: ConfigFlag = None,
+    help_: HelpFlag = False,
+) -> None:
+    """Execute read-only 'branded diario' command."""
+    _ = help_
+    runtime = _get_runtime(ctx)
+    cfg_arg = _resolve_effective_config_arg(ctx, config)
+    app_config = _load_config_or_exit(runtime.console, cfg_arg)
+    prompter = _InteractivePrompter(runtime.console, custom_prompt=runtime.prompt_fn)
+    try:
+        rc = cmd_diario(
+            dia=dia,
+            semana=semana,
+            elegir_semana=elegir_semana,
+            mes=mes,
+            desde=desde,
+            hasta=hasta,
+            todo=todo,
+            incluir_vacios=incluir_vacios,
+            no_guardar=no_guardar,
+            config=app_config,
+            console=runtime.console,
+            prompter=prompter,
+        )
+    finally:
+        prompter.close()
+    _exit_if_nonzero(rc)
+
+
+@app.command(
+    "corte",
+    help=(
+        "Muestra el desglose y periodo del corte pendiente, registra el pago real en USD, "
+        "cierra como (Pagado), abre el siguiente corte y sincroniza copia opcional."
+    ),
+    epilog=(
+        "[bold]Ejemplos Prácticos:[/bold]\n"
+        "  [cyan]uv run branded corte[/cyan]\n"
+        "  [cyan]uv run branded corte --fecha-cierre 2026-12-05[/cyan]\n"
+        "  [cyan]uv run branded corte --config config.json[/cyan]"
+    ),
+)
+def corte_command(
+    ctx: typer.Context,
+    fecha_cierre: Annotated[
+        str | None,
+        typer.Option(
+            "--fecha-cierre",
+            help=(
+                "Fecha de cierre manual en formato YYYY-MM-DD "
+                "(por defecto usa la última transacción del corte)."
+            ),
+            rich_help_panel="Opciones de Liquidación",
+        ),
+    ] = None,
+    config: ConfigFlag = None,
+    help_: HelpFlag = False,
+) -> None:
+    """Execute 'branded corte' command."""
+    _ = help_
+    runtime = _get_runtime(ctx)
+    cfg_arg = _resolve_effective_config_arg(ctx, config)
+    app_config = _load_config_or_exit(runtime.console, cfg_arg)
+    prompter = _InteractivePrompter(runtime.console, custom_prompt=runtime.prompt_fn)
+    try:
+        rc = cmd_corte(
+            fecha_cierre=fecha_cierre,
+            config=app_config,
+            console=runtime.console,
+            prompter=prompter,
+        )
+    finally:
+        prompter.close()
+    _exit_if_nonzero(rc)
+
+
+@app.command(
+    "auditar",
+    help=(
+        "Auditoría de solo lectura: valida esquema, fórmulas sin referencias circulares, "
+        "filas sin clasificar, tasa de descalificación y cuadre con saldo en plataforma."
+    ),
+    epilog=(
+        "[bold]Ejemplos Prácticos:[/bold]\n"
+        "  [cyan]uv run branded auditar[/cyan]\n"
+        "  [cyan]uv run branded auditar --saldo-actual 1532[/cyan]"
+    ),
+)
+def auditar_command(
+    ctx: typer.Context,
+    saldo_actual: Annotated[
+        int | None,
+        typer.Option(
+            "--saldo-actual",
+            min=0,
+            help="Saldo visible actual en puntos en Branded Surveys para auditar conciliación.",
+            rich_help_panel="Conciliación",
+        ),
+    ] = None,
+    config: ConfigFlag = None,
+    help_: HelpFlag = False,
+) -> None:
+    """Execute read-only 'branded auditar' command."""
+    _ = help_
+    runtime = _get_runtime(ctx)
+    cfg_arg = _resolve_effective_config_arg(ctx, config)
+    app_config = _load_config_or_exit(runtime.console, cfg_arg)
+    _exit_if_nonzero(
+        cmd_auditar(
+            saldo_actual=saldo_actual,
+            config=app_config,
+            console=runtime.console,
+        )
     )
 
-    p_auditar = subparsers.add_parser(
-        "auditar",
-        parents=[common],
-        add_help=False,
-        help="Valida integridad de fórmulas, categorías, tasa de descalificación y saldo.",
-    )
-    _configure_rich_parser(p_auditar, console, "auditar")
-    p_auditar.add_argument(
-        "--saldo-actual",
-        type=int,
-        default=None,
-        help="Saldo actual en puntos en Branded Surveys para auditar conciliación.",
-    )
 
-    p_config = subparsers.add_parser(
-        "config",
-        parents=[common],
-        add_help=False,
-        help="Muestra la configuración resuelta o inicializa la configuración global (--init).",
-    )
-    _configure_rich_parser(p_config, console, "config")
-    p_config.add_argument(
-        "--init",
-        action="store_true",
-        help="Inicializa config.json en el directorio estándar global de usuario.",
-    )
-    p_config.add_argument(
-        "--excel-path",
-        type=str,
-        default=None,
-        help="Ruta personalizada para excel_path al ejecutar --init.",
-    )
-    p_config.add_argument(
-        "--sync-copy-path",
-        type=str,
-        default=None,
-        help="Ruta de sincronización externa (ej. Google Drive) al ejecutar --init.",
-    )
-    p_config.add_argument(
-        "--force",
-        action="store_true",
-        help="Sobrescribe la configuración global existente sin pedir confirmación (--init).",
-    )
+@app.command(
+    "config",
+    help=(
+        "Inspecciona en solo lectura la configuración y rutas efectivas resueltas, "
+        "o inicializa la configuración global estándar con --init."
+    ),
+    epilog=(
+        "[bold]Ejemplos Prácticos:[/bold]\n"
+        "  [cyan]branded config[/cyan]\n"
+        "  [cyan]branded config --init[/cyan]\n"
+        "  [cyan]branded config --init --excel-path ~/Branded/Control.xlsx[/cyan]\n"
+        "  [cyan]branded config --init --excel-path Control.xlsx "
+        "--sync-copy-path /mnt/chromeos/GoogleDrive/MyDrive/Branded[/cyan]"
+    ),
+)
+def config_command(
+    ctx: typer.Context,
+    init: Annotated[
+        bool,
+        typer.Option(
+            "--init",
+            help="Inicializa config.json en el directorio estándar global de usuario.",
+            rich_help_panel="Inicialización Global",
+        ),
+    ] = False,
+    excel_path: Annotated[
+        str | None,
+        typer.Option(
+            "--excel-path",
+            help="Ruta personalizada para excel_path al ejecutar --init.",
+            rich_help_panel="Inicialización Global",
+        ),
+    ] = None,
+    sync_copy_path: Annotated[
+        str | None,
+        typer.Option(
+            "--sync-copy-path",
+            help="Ruta de sincronización externa (ej. Google Drive) o '' al ejecutar --init.",
+            rich_help_panel="Inicialización Global",
+        ),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            help="Sobrescribe la configuración global existente sin pedir confirmación (--init).",
+            rich_help_panel="Inicialización Global",
+        ),
+    ] = False,
+    config: ConfigFlag = None,
+    help_: HelpFlag = False,
+) -> None:
+    """Execute 'branded config' command."""
+    _ = help_
+    runtime = _get_runtime(ctx)
+    cfg_arg = _resolve_effective_config_arg(ctx, config)
 
-    return parser
+    if not init and (excel_path is not None or sync_copy_path is not None or force):
+        runtime.console.print(
+            "[bold red]Error de argumentos:[/bold red] --excel-path, --sync-copy-path y "
+            "--force solo pueden usarse junto con --init."
+        )
+        runtime.console.print(
+            "[dim]Ejecute [cyan]branded config --help[/cyan] para ver el uso válido.[/dim]"
+        )
+        raise typer.Exit(code=2)
+
+    if init:
+        prompter_init = _InteractivePrompter(runtime.console, custom_prompt=runtime.prompt_fn)
+        try:
+            rc = cmd_config_init(
+                config_arg=cfg_arg,
+                excel_path=excel_path,
+                sync_copy_path=sync_copy_path,
+                force=force,
+                console=runtime.console,
+                prompter=prompter_init,
+            )
+        except (OSError, ValueError) as exc:
+            runtime.console.print(
+                f"[bold red]Error de configuración:[/bold red] {escape(str(exc))}"
+            )
+            raise typer.Exit(code=1) from exc
+        finally:
+            prompter_init.close()
+        _exit_if_nonzero(rc)
+        return
+
+    app_config = _load_config_or_exit(runtime.console, cfg_arg)
+    _exit_if_nonzero(cmd_config_show(app_config, runtime.console))
 
 
 def main(
@@ -2036,74 +2368,47 @@ def main(
 ) -> int:
     """CLI entry point returning POSIX exit code."""
     active_console = console if console is not None else Console()
-    parser = build_arg_parser(active_console)
+    runtime = _CliRuntime(
+        console=active_console,
+        prompt_fn=prompt_fn,
+        stdin_text=stdin_text,
+        capture_help_to_console=console is not None,
+    )
+    click_command = typer.main.get_command(app)
     try:
-        args = parser.parse_args(list(argv) if argv is not None else None)
+        result: object = click_command.main(
+            args=list(argv) if argv is not None else None,
+            prog_name="branded",
+            standalone_mode=False,
+            obj=runtime,
+        )
+        return result if isinstance(result, int) else 0
+    except typer.Exit as exc:
+        return int(exc.exit_code)
+    except typer.TyperException as exc:
+        raw_exit: object = getattr(exc, "exit_code", 1)
+        exit_code = raw_exit if isinstance(raw_exit, int) else 1
+        format_fn: object = getattr(exc, "format_message", None)
+        message = str(format_fn()) if callable(format_fn) else str(exc)
+        if exit_code == 2:
+            active_console.print(f"[bold red]Error de argumentos:[/bold red] {escape(message)}")
+            raw_ctx: object = getattr(exc, "ctx", None)
+            raw_cmd_path: object = getattr(raw_ctx, "command_path", None)
+            cmd_path = raw_cmd_path if isinstance(raw_cmd_path, str) else "branded"
+            active_console.print(
+                f"[dim]Ejecute [cyan]{escape(cmd_path)} --help[/cyan] "
+                "para ver opciones y ejemplos.[/dim]"
+            )
+        else:
+            active_console.print(f"[bold red]Error:[/bold red] {escape(message)}")
+        return exit_code
+    except (KeyboardInterrupt, typer.Abort):
+        active_console.print("\n[yellow]Operación interrumpida por el usuario.[/yellow]")
+        return 130
     except SystemExit as exc:
         if isinstance(exc.code, int):
             return exc.code
         return 0 if exc.code is None else 1
-
-    if args.command is None:
-        parser.print_help()
-        return 0
-
-    if (
-        args.command == "config"
-        and not args.init
-        and (args.excel_path is not None or args.sync_copy_path is not None or args.force)
-    ):
-        active_console.print(
-            "[bold red]Error de argumentos:[/bold red] --excel-path, --sync-copy-path y "
-            "--force solo pueden usarse junto con --init."
-        )
-        active_console.print(
-            "[dim]Ejecute [cyan]branded config --help[/cyan] para ver el uso válido.[/dim]"
-        )
-        return 2
-
-    if args.command == "config" and args.init:
-        prompter_init = _InteractivePrompter(active_console, custom_prompt=prompt_fn)
-        try:
-            return cmd_config_init(args, active_console, prompter_init)
-        except (OSError, ValueError) as exc:
-            active_console.print(f"[bold red]Error de configuración:[/bold red] {escape(str(exc))}")
-            return 1
-        except KeyboardInterrupt:
-            active_console.print("\n[yellow]Operación interrumpida por el usuario.[/yellow]")
-            return 130
-        finally:
-            prompter_init.close()
-
-    cfg_arg: str | None = getattr(args, "config", None)
-    cfg_path = Path(cfg_arg) if cfg_arg is not None else None
-    try:
-        config = load_app_config(cfg_path)
-    except (OSError, ValueError) as exc:
-        active_console.print(f"[bold red]Error de configuración:[/bold red] {escape(str(exc))}")
-        return 1
-
-    prompter = _InteractivePrompter(active_console, custom_prompt=prompt_fn)
-    try:
-        if args.command == "cargar":
-            return cmd_cargar(args, config, active_console, prompter, stdin_text=stdin_text)
-        if args.command == "diario":
-            return cmd_diario(args, config, active_console, prompter)
-        if args.command == "corte":
-            return cmd_corte(args, config, active_console, prompter)
-        if args.command == "estado":
-            return cmd_estado(config, active_console)
-        if args.command == "auditar":
-            return cmd_auditar(args, config, active_console)
-        if args.command == "config":
-            return cmd_config_show(config, active_console)
-        parser.print_help()
-        return 0
-    except KeyboardInterrupt:
-        active_console.print("\n[yellow]Operación interrumpida por el usuario.[/yellow]")
-        return 130
-    finally:
-        prompter.close()
 
 
 if __name__ == "__main__":

@@ -634,14 +634,23 @@ def test_cli_diario_semana_relative_and_argparse_forms(
     assert main(["diario", "--semana", "2", "--config", str(cfg_path)], console=c_pos) == 2
     assert "Índice de semana inválido" in c_pos.export_text()
 
-    # Unknown short flag -x still rejected by argparse with code 2
-    c_bad_flag = Console(record=True, width=140)
-    assert main(["diario", "--semana", "-x", "--config", str(cfg_path)], console=c_bad_flag) == 2
+    # Invalid --semana value '-x' and unknown short flag '-x' both exit with code 2
+    c_bad_val = Console(record=True, width=140)
+    assert main(["diario", "--semana", "-x", "--config", str(cfg_path)], console=c_bad_val) == 2
+    assert "Semana inválida" in c_bad_val.export_text()
 
-    # Help flag -h still works cleanly
+    c_bad_flag = Console(record=True, width=140)
+    assert main(["diario", "-x", "--config", str(cfg_path)], console=c_bad_flag) == 2
+    assert "branded diario --help" in c_bad_flag.export_text()
+
+    # Help flag -h works cleanly alongside --elegir-semana and standalone
     c_help = Console(record=True, width=140)
-    assert main(["diario", "--semana", "-h"], console=c_help) == 0
+    assert main(["diario", "--elegir-semana", "-h"], console=c_help) == 0
     assert "branded diario" in c_help.export_text()
+
+    c_help_direct = Console(record=True, width=140)
+    assert main(["diario", "-h"], console=c_help_direct) == 0
+    assert "--elegir-semana" in c_help_direct.export_text()
 
 
 def test_cli_diario_semana_interactive_menu_flow(
@@ -670,7 +679,14 @@ def test_cli_diario_semana_interactive_menu_flow(
     ans_pick2 = iter(["99", "2"])
     c_pick2 = Console(record=True, width=140)
     rc_pick2 = main(
-        ["diario", "--semana", "--incluir-vacios", "--no-guardar", "--config", str(cfg_path)],
+        [
+            "diario",
+            "--elegir-semana",
+            "--incluir-vacios",
+            "--no-guardar",
+            "--config",
+            str(cfg_path),
+        ],
         console=c_pick2,
         prompt_fn=lambda _p: next(ans_pick2),
     )
@@ -682,10 +698,20 @@ def test_cli_diario_semana_interactive_menu_flow(
     assert "TOTAL (7 días | 3 con actividad)" in out_pick2
     assert "4,818" in out_pick2
 
+    # 1b. Short alias -S opens the exact same interactive week menu
+    c_short = Console(record=True, width=140)
+    rc_short = main(
+        ["diario", "-S", "--no-guardar", "--config", str(cfg_path)],
+        console=c_short,
+        prompt_fn=lambda _p: "2",
+    )
+    assert rc_short == 0
+    assert "4,818" in c_short.export_text()
+
     # 2. Enter selects default #1 (2026-W50)
     c_enter = Console(record=True, width=140)
     rc_enter = main(
-        ["diario", "--semana", "--config", str(cfg_path)],
+        ["diario", "--elegir-semana", "--config", str(cfg_path)],
         console=c_enter,
         prompt_fn=lambda _p: "",
     )
@@ -695,7 +721,7 @@ def test_cli_diario_semana_interactive_menu_flow(
     # 3. 'c' cancels cleanly without creating .txt
     c_cancel = Console(record=True, width=140)
     rc_cancel = main(
-        ["diario", "--semana", "--config", str(cfg_path)],
+        ["diario", "--elegir-semana", "--config", str(cfg_path)],
         console=c_cancel,
         prompt_fn=lambda _p: "c",
     )
@@ -703,7 +729,7 @@ def test_cli_diario_semana_interactive_menu_flow(
     assert "Selección de semana cancelada" in c_cancel.export_text()
     assert not reports_dir.exists()
 
-    # 4. Mutually exclusive conflict --dia hoy --semana rejects BEFORE prompting
+    # 4. Mutually exclusive conflicts reject BEFORE prompting
     called = False
 
     def _fail_if_prompted(_p: str) -> str:
@@ -711,15 +737,16 @@ def test_cli_diario_semana_interactive_menu_flow(
         called = True
         return "1"
 
-    c_conflict = Console(record=True, width=140)
-    rc_conflict = main(
-        ["diario", "--dia", "hoy", "--semana", "--config", str(cfg_path)],
-        console=c_conflict,
-        prompt_fn=_fail_if_prompted,
-    )
-    assert rc_conflict == 2
-    assert called is False
-    assert "mutuamente excluyentes" in c_conflict.export_text()
+    for conflict_argv in (
+        ["diario", "--dia", "hoy", "--elegir-semana", "--config", str(cfg_path)],
+        ["diario", "--elegir-semana", "--semana", "0", "--config", str(cfg_path)],
+        ["diario", "-S", "--semana", "-1", "--config", str(cfg_path)],
+    ):
+        c_conflict = Console(record=True, width=140)
+        rc_conflict = main(conflict_argv, console=c_conflict, prompt_fn=_fail_if_prompted)
+        assert rc_conflict == 2
+        assert called is False
+        assert "mutuamente excluyentes" in c_conflict.export_text()
 
     # 5. EOFError without interactive input exits cleanly with code 1
     def _raise_eof(_p: str) -> str:
@@ -727,7 +754,7 @@ def test_cli_diario_semana_interactive_menu_flow(
 
     c_eof = Console(record=True, width=140)
     rc_eof = main(
-        ["diario", "--semana", "--config", str(cfg_path)],
+        ["diario", "--elegir-semana", "--config", str(cfg_path)],
         console=c_eof,
         prompt_fn=_raise_eof,
     )
@@ -756,7 +783,7 @@ def test_cli_diario_semana_interactive_menu_flow(
     c_compact = Console(record=True, width=140)
     assert (
         main(
-            ["diario", "--semana", "--config", str(cfg_path)],
+            ["diario", "--elegir-semana", "--config", str(cfg_path)],
             console=c_compact,
             prompt_fn=lambda _p: "c",
         )
@@ -778,5 +805,5 @@ def test_cli_diario_semana_interactive_menu_flow(
         encoding="utf-8",
     )
     c_empty = Console(record=True, width=140)
-    assert main(["diario", "--semana", "--config", str(empty_cfg)], console=c_empty) == 0
+    assert main(["diario", "--elegir-semana", "--config", str(empty_cfg)], console=c_empty) == 0
     assert "aún no tiene transacciones registradas" in c_empty.export_text()

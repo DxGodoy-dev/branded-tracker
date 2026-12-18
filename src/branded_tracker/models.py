@@ -389,7 +389,7 @@ class WorkerDailyReport:
 
 @dataclass(frozen=True, slots=True)
 class WeekOption:
-    """Selectable ISO-8601 week summary for interactive 'branded diario --semana'."""
+    """Selectable ISO-8601 week summary for interactive 'branded diario --elegir-semana'."""
 
     index: int
     iso_year: int

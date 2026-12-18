@@ -395,3 +395,28 @@ def test_cli_estado_active_workbook_footer_and_bracket_escaping(
     out_flag = " ".join(c_flag.export_text().split())
     assert f"Libro activo: {target_xlsx} (origen: --config)" in out_flag
     assert "None" not in out_flag
+
+    # 3. Root-level --config and -c work identically, while conflicting dual --config exits 2
+    c_root = Console(record=True, width=180)
+    assert main(["--config", str(cfg_file), "estado"], console=c_root) == 0
+    assert f"Libro activo: {target_xlsx} (origen: --config)" in " ".join(
+        c_root.export_text().split()
+    )
+
+    c_short = Console(record=True, width=180)
+    assert main(["-c", str(cfg_file), "estado"], console=c_short) == 0
+    assert f"Libro activo: {target_xlsx} (origen: --config)" in " ".join(
+        c_short.export_text().split()
+    )
+
+    other_cfg = bracket_dir / "other.json"
+    other_cfg.write_text("{}", encoding="utf-8")
+    c_conflict = Console(record=True, width=180)
+    assert (
+        main(
+            ["--config", str(cfg_file), "estado", "--config", str(other_cfg)],
+            console=c_conflict,
+        )
+        == 2
+    )
+    assert "valores distintos para --config" in c_conflict.export_text()

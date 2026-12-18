@@ -156,7 +156,7 @@ def test_cli_ambiguous_per_item_typo_reprompts_and_preserves_item(
 
 
 def test_rich_help_global_and_all_subcommands() -> None:
-    # Global --help and no-args invocation
+    # Global --help, -h, and no-args invocation
     for argv in ([], ["--help"], ["-h"]):
         console = Console(record=True, width=130)
         rc = main(argv, console=console)
@@ -164,29 +164,29 @@ def test_rich_help_global_and_all_subcommands() -> None:
         out = console.export_text()
         for expected in (
             "branded-tracker",
-            "Uso: branded <subcomando> [opciones]",
+            "Usage: branded",
             "estado",
             "cargar",
             "diario",
             "corte",
             "auditar",
             "config",
-            "--saldo-actual",
-            "--file",
-            "--saldo",
-            "--semana",
+            "--config",
+            "-c",
             "Ejemplos Prácticos",
         ):
             assert expected in out
 
-    # Subcommand --help checks
+    # Subcommand --help and -h checks
     sub_expectations = {
-        "estado": ("branded estado", "--config"),
-        "cargar": ("branded cargar", "--file", "--saldo"),
+        "estado": ("branded estado", "--config", "-c"),
+        "cargar": ("branded cargar", "--file", "--saldo", "--config"),
         "diario": (
             "branded diario",
             "--dia",
-            "--semana [VAL]",
+            "--semana",
+            "--elegir-semana",
+            "-S",
             "--mes",
             "--desde",
             "--hasta",
@@ -194,10 +194,9 @@ def test_rich_help_global_and_all_subcommands() -> None:
             "--incluir-vacios",
             "--no-guardar",
             "YYYY-Www",
-            "-1..-N",
         ),
         "corte": ("branded corte", "--fecha-cierre", "--config"),
-        "auditar": ("branded auditar", "--saldo-actual"),
+        "auditar": ("branded auditar", "--saldo-actual", "--config"),
         "config": (
             "branded config",
             "--init",
@@ -208,12 +207,13 @@ def test_rich_help_global_and_all_subcommands() -> None:
         ),
     }
     for subcmd, markers in sub_expectations.items():
-        console = Console(record=True, width=130)
-        rc = main([subcmd, "--help"], console=console)
-        assert rc == 0
-        out = console.export_text()
-        for marker in markers:
-            assert marker in out
+        for help_flag in ("--help", "-h"):
+            console = Console(record=True, width=130)
+            rc = main([subcmd, help_flag], console=console)
+            assert rc == 0
+            out = console.export_text()
+            for marker in markers:
+                assert marker in out
 
     # Invalid CLI argument exits cleanly with code 2
     err_console = Console(record=True, width=120)

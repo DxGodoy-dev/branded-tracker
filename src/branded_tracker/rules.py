@@ -711,8 +711,8 @@ def _resolve_week_bounds(raw: str, today: date) -> tuple[int, int, date, date]:
     elif _INVALID_INT_WEEK_RE.match(cleaned):
         msg = (
             f"Índice de semana inválido: {raw!r}. Use 0 (semana actual), "
-            "-1 (semana pasada), -2, ...; o ejecute 'branded diario --semana' "
-            "sin valor para elegir desde el menú numerado."
+            "-1 (semana pasada), -2, ...; o ejecute 'branded diario --elegir-semana' "
+            "(o '-S') para elegir desde el menú numerado."
         )
         raise ValueError(msg)
     elif (week_match := _ISO_WEEK_RE.match(cleaned)) is not None:
@@ -728,7 +728,7 @@ def _resolve_week_bounds(raw: str, today: date) -> tuple[int, int, date, date]:
     else:
         msg = (
             f"Semana inválida: {raw!r}. Use 0, -1, -2, ..., YYYY-Www (ej. 2026-W49), "
-            "'actual', 'anterior', una fecha YYYY-MM-DD o '--semana' sin valor."
+            "'actual', 'anterior', una fecha YYYY-MM-DD o '--elegir-semana' ('-S')."
         )
         raise ValueError(msg)
 
@@ -849,6 +849,7 @@ def validate_exclusive_date_filters(
     *,
     dia: str | None = None,
     semana: str | None = None,
+    elegir_semana: bool = False,
     mes: str | None = None,
     desde: str | None = None,
     hasta: str | None = None,
@@ -861,6 +862,8 @@ def validate_exclusive_date_filters(
         active_groups.append("--dia")
     if semana is not None:
         active_groups.append("--semana")
+    if elegir_semana:
+        active_groups.append("--elegir-semana")
     if mes is not None:
         active_groups.append("--mes")
     if has_range:
@@ -878,6 +881,7 @@ def resolve_date_filter(
     *,
     dia: str | None = None,
     semana: str | None = None,
+    elegir_semana: bool = False,
     mes: str | None = None,
     desde: str | None = None,
     hasta: str | None = None,
@@ -891,6 +895,7 @@ def resolve_date_filter(
     validate_exclusive_date_filters(
         dia=dia,
         semana=semana,
+        elegir_semana=elegir_semana,
         mes=mes,
         desde=desde,
         hasta=hasta,

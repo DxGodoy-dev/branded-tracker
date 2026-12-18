@@ -123,7 +123,7 @@ uv run branded diario
 
 # Filtros disponibles (mutuamente excluyentes)
 uv run branded diario --dia ayer
-uv run branded diario --semana              # Menú interactivo numerado de semanas ISO
+uv run branded diario --elegir-semana       # Menú interactivo numerado de semanas ISO (o -S)
 uv run branded diario --semana 0            # Semana ISO actual (equivale a --semana actual)
 uv run branded diario --semana -1           # Semana ISO pasada (o --semana=-1, -2, ...)
 uv run branded diario --semana 2026-12-03   # Semana ISO que contiene esa fecha
